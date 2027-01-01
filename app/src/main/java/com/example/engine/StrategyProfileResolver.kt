@@ -251,12 +251,12 @@ object StrategyProfileResolver {
             maxActivationsPerRound = if (ModifierId.LIMITED_ACTIVATIONS in effectiveMods) 2 else null,
             boosterCostDelta = (if (ModifierId.BOOSTED in effectiveMods) -1 else 0) +
                 (if (ModifierId.RAMP_UP in effectiveMods) {
-                    val acts = if (ModifierId.LIMITED_ACTIVATIONS in effectiveMods) {
-                        params.boosterActivationsThisTurn.coerceAtMost(2)
+                    val roundActs = maxOf(params.boosterActivationsThisRound, params.boosterActivationsThisTurn)
+                    if (ModifierId.LIMITED_ACTIVATIONS in effectiveMods) {
+                        roundActs.coerceAtMost(2)
                     } else {
-                        params.boosterActivationsThisTurn
+                        roundActs
                     }
-                    acts
                 } else 0),
             boosterCostHalf = ModifierId.SUPER_SPRINT in effectiveMods,
             defaultRiskProfile = defaultRisk,

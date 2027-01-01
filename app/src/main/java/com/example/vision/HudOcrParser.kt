@@ -38,9 +38,9 @@ object HudOcrParser {
 
     private val scoreTargetRegex = Regex("""([0-9Oo|lI]{1,3}(?:[., ][0-9Oo|lISBGZ]{3})*|[0-9Oo|lISBGZ]{1,7})\s*/\s*([0-9Oo|lISBGZ]{1,3}(?:[., ][0-9Oo|lISBGZ]{3})*|[0-9Oo|lISBGZ]{1,7})""")
     private val timerRegex = Regex("""\b(\d{1,2})\s*:\s*([0-5]\d)\b""")
-    private val timeLeftRegex = Regex("""(?i)\b(?:time\s*left|waktu\s*sisa|sisa\s*waktu)\s*[:\-]?\s*(\d{1,3})\b""")
-    private val roundRegex = Regex("""(?i)\b(?:round|ronde|rd)\s*(\d{1,2})\s*(?:/|of|dari)\s*(\d{1,2})\b""")
-    private val movesLabelRegex = Regex("""(?i)\b(?:moves?(?:\s*left)?|langkah(?:\s*sisa)?|sisa(?:\s*langkah)?)\s*[:\-]?\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:moves?|langkah|left)\b""")
+    private val timeLeftRegex = Regex("""(?i)\b(?:time\s*left|waktu\s*sisa|sisa\s*waktu)\s*[:\-]?\s*([0-9Oo|lISBGZ]{1,3})\b""")
+    private val roundRegex = Regex("""(?i)\b(?:round|ronde|rd)\s*([0-9Oo|lISBGZ]{1,2})\s*(?:/|of|dari)\s*([0-9Oo|lISBGZ]{1,2})\b""")
+    private val movesLabelRegex = Regex("""(?i)\b(?:moves?(?:\s*left)?|langkah(?:\s*sisa)?|sisa(?:\s*langkah)?)\s*[:\-]?\s*([0-9Oo|lISBGZ]{1,2})\b|\b([0-9Oo|lISBGZ]{1,2})\s*(?:moves?|langkah|left)\b""")
     private val hpLabelRegex = Regex("""(?i)\bhp\s*[:\-]?\s*(\d{1,4})\b""")
     private val standaloneNumberRegex = Regex("""\b\d{1,3}(?:[.,]\d{3})+\b|\b\d{1,6}\b""")
     private val soloSpaceNumberRegex = Regex("""\b\d{1,3}(?:[., ]\d{3})+\b|\b\d{1,6}\b""")
@@ -70,8 +70,8 @@ object HudOcrParser {
         // 1. Round "Round 2/5" (extract & strip so it never leaks into scoreTargetRegex)
         var workingText = flatText
         roundRegex.find(workingText)?.let { m ->
-            curRound = m.groupValues[1].toIntOrNull()
-            totRounds = m.groupValues[2].toIntOrNull()
+            curRound = parseLocaleInt(m.groupValues[1])
+            totRounds = parseLocaleInt(m.groupValues[2])
             workingText = workingText.replace(roundRegex, " ")
         }
 
@@ -89,7 +89,7 @@ object HudOcrParser {
             }
         }
         timeLeftRegex.find(textWithoutTimer)?.let { m ->
-            val secs = m.groupValues[1].toIntOrNull()
+            val secs = parseLocaleInt(m.groupValues[1])
             if (secs != null && secs in 0..600) {
                 timerSec = secs
                 textWithoutTimer = textWithoutTimer.replace(timeLeftRegex, " ")
@@ -125,7 +125,7 @@ object HudOcrParser {
         // 4. Labeled moves fallback (uses textWithoutTimer so "Time Left: 102" never leaks into moves)
         var consumedMovesByStrip = false
         movesLabelRegex.find(textWithoutTimer)?.let { m ->
-            val cand = (m.groupValues[1].ifEmpty { m.groupValues[2] }).toIntOrNull()
+            val cand = parseLocaleInt(m.groupValues[1].ifEmpty { m.groupValues[2] })
             if (cand != null && cand in 0..45) {
                 moves = cand
                 textWithoutTimer = textWithoutTimer.replace(movesLabelRegex, " ")

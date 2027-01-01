@@ -73,7 +73,9 @@ import com.example.R
 import com.example.engine.EvaluationResult
 import com.example.engine.MoveRecommendation
 import com.example.engine.StrategyProfileResolver
+import com.example.model.BoosterActionKind
 import com.example.model.BoosterCatalog
+import com.example.model.EngineSpeedPreset
 import kotlin.math.roundToInt
 
 /**
@@ -111,7 +113,17 @@ fun HomeTabScreen(
             onStartOverlay = onStartOverlay,
             onStopOverlay = onStopOverlay,
             onMoveToGame = onMoveToGame,
-            onRequestOverlayPermission = onRequestOverlayPermission
+            onRequestOverlayPermission = onRequestOverlayPermission,
+            onCycleSpeedPreset = {
+                viewModel.updateKillSwitch { ks ->
+                    val next = when (ks.speedPreset) {
+                        EngineSpeedPreset.DEEP -> EngineSpeedPreset.BALANCED
+                        EngineSpeedPreset.BALANCED -> EngineSpeedPreset.FLASH
+                        EngineSpeedPreset.FLASH -> EngineSpeedPreset.DEEP
+                    }
+                    ks.copy(speedPreset = next)
+                }
+            }
         )
 
         // Live quick-action chips
@@ -215,19 +227,52 @@ fun HomeTabScreen(
         // Live Status Strip
         val isLastMoveUrgent = effectiveParams.movesRemaining == 1
         val isBoosterReady = effectiveParams.isBoosterReady
+        val previewRecEval = state.previewEvaluation as? EvaluationResult.Recommendations
+        val activeTiming = previewRecEval?.timingAdvice
+        val estPrefix = if (effectiveParams.isBoosterChargeEstimated && !isBoosterReady) "~" else ""
+        val fallbackChargeStr = effectiveParams.boosterChargeCurrent?.let { cur ->
+            val target = effectiveParams.boosterChargeTarget ?: 7
+            "$estPrefix$cur/$target"
+        }
+        val boosterStatValue = when (activeTiming?.actionKind) {
+            BoosterActionKind.ACTIVATE_NOW -> "TEKAN!"
+            BoosterActionKind.HOLD_AFTER_MOVE -> "TAHAN #1"
+            BoosterActionKind.HOLD_TIMER_OR_CAP -> "TAHAN ⏱"
+            BoosterActionKind.LOCKED_OUT -> "BATAS"
+            BoosterActionKind.HOLD_CHARGING -> activeTiming.chargeProgressText ?: fallbackChargeStr ?: "ISI"
+            null -> when {
+                isBoosterReady -> "SIAP!"
+                fallbackChargeStr != null -> fallbackChargeStr
+                else -> "—"
+            }
+        }
+        val boosterStatAccent = when (activeTiming?.actionKind) {
+            BoosterActionKind.ACTIVATE_NOW -> MaterialTheme.colorScheme.secondary
+            BoosterActionKind.HOLD_AFTER_MOVE,
+            BoosterActionKind.HOLD_TIMER_OR_CAP,
+            BoosterActionKind.LOCKED_OUT -> MaterialTheme.colorScheme.tertiary
+            BoosterActionKind.HOLD_CHARGING -> MaterialTheme.colorScheme.primary
+            null -> if (isBoosterReady) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+        }
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             color = when {
                 isLastMoveUrgent -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f)
-                isBoosterReady -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                activeTiming?.actionKind == BoosterActionKind.ACTIVATE_NOW || (activeTiming == null && isBoosterReady) ->
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                activeTiming?.actionKind == BoosterActionKind.HOLD_AFTER_MOVE ->
+                    MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)
                 else -> MaterialTheme.colorScheme.surface
             },
             border = BorderStroke(
                 width = if (isLastMoveUrgent || isBoosterReady) 1.5.dp else 1.dp,
                 color = when {
                     isLastMoveUrgent -> MaterialTheme.colorScheme.tertiary
-                    isBoosterReady -> MaterialTheme.colorScheme.secondary
+                    activeTiming?.actionKind == BoosterActionKind.ACTIVATE_NOW || (activeTiming == null && isBoosterReady) ->
+                        MaterialTheme.colorScheme.secondary
+                    activeTiming?.actionKind == BoosterActionKind.HOLD_AFTER_MOVE ->
+                        MaterialTheme.colorScheme.tertiary
                     else -> MaterialTheme.colorScheme.outline
                 }
             )
@@ -236,7 +281,7 @@ fun HomeTabScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 MiniHudStat(
@@ -250,6 +295,14 @@ fun HomeTabScreen(
                     value = effectiveParams.currentScore.toString(),
                     accent = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
+                )
+                MiniHudStat(
+                    label = "BOOSTER",
+                    value = boosterStatValue,
+                    accent = boosterStatAccent,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("home_booster_status_stat")
                 )
                 MiniHudStat(
                     label = if (effectiveParams.targetScore != null) "TARGET" else "TIMER",
@@ -282,7 +335,8 @@ private fun HeroCommandCard(
     onStartOverlay: () -> Unit,
     onStopOverlay: () -> Unit,
     onMoveToGame: () -> Unit,
-    onRequestOverlayPermission: () -> Unit
+    onRequestOverlayPermission: () -> Unit,
+    onCycleSpeedPreset: () -> Unit
 ) {
     val running = state.liveState.isServiceRunning
 
@@ -335,12 +389,53 @@ private fun HeroCommandCard(
                         showDot = true,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.82f)
                     )
+                    val activePreset = state.calibration.killSwitch.speedPreset
+                    val presetShort = when (activePreset) {
+                        EngineSpeedPreset.DEEP -> "Dalam"
+                        EngineSpeedPreset.BALANCED -> "Seimbang"
+                        EngineSpeedPreset.FLASH -> "Kilat"
+                    }
+                    val presetAccent = when (activePreset) {
+                        EngineSpeedPreset.DEEP -> MaterialTheme.colorScheme.primary
+                        EngineSpeedPreset.BALANCED -> MaterialTheme.colorScheme.secondary
+                        EngineSpeedPreset.FLASH -> MaterialTheme.colorScheme.tertiary
+                    }
                     if (!overlayGranted) {
                         StatusBadgePill(
                             text = "Izin Overlay Belum",
                             accent = MaterialTheme.colorScheme.tertiary,
                             containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f)
                         )
+                    } else {
+                        Surface(
+                            onClick = onCycleSpeedPreset,
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f),
+                            border = BorderStroke(1.dp, presetAccent),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("home_speed_preset_chip")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Bolt,
+                                    contentDescription = "Ubah kedalaman analisis",
+                                    tint = presetAccent,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = presetShort,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = presetAccent,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -668,17 +763,107 @@ private fun Top3RecommendationsSection(
                     thermalLabel = state.liveState.thermalLevel.label
                 )
 
-                // Timing & booster target strip
+                // Adaptive Booster Decision & Charge Progress Card
+                val effectiveParams = if (state.liveState.isServiceRunning) state.liveState.effectiveParams else state.params
+                val timing = eval.timingAdvice
+                val decisionHeadline = when (timing.actionKind) {
+                    BoosterActionKind.ACTIVATE_NOW -> "⚡ TEKAN BOOSTER SEKARANG"
+                    BoosterActionKind.HOLD_AFTER_MOVE -> "✋ TAHAN BOOSTER DULU"
+                    BoosterActionKind.HOLD_TIMER_OR_CAP -> "⏱ TAHAN BOOSTER"
+                    BoosterActionKind.LOCKED_OUT -> "⛔ BOOSTER TERKUNCI"
+                    BoosterActionKind.HOLD_CHARGING -> "⏳ KUMPULKAN ENERGI"
+                }
+                val accentColor = when (timing.actionKind) {
+                    BoosterActionKind.ACTIVATE_NOW -> MaterialTheme.colorScheme.secondary
+                    BoosterActionKind.HOLD_AFTER_MOVE,
+                    BoosterActionKind.HOLD_TIMER_OR_CAP,
+                    BoosterActionKind.LOCKED_OUT -> MaterialTheme.colorScheme.tertiary
+                    BoosterActionKind.HOLD_CHARGING -> MaterialTheme.colorScheme.primary
+                }
+                val pillContentColor = when (timing.actionKind) {
+                    BoosterActionKind.ACTIVATE_NOW -> MaterialTheme.colorScheme.onSecondary
+                    BoosterActionKind.HOLD_AFTER_MOVE,
+                    BoosterActionKind.HOLD_TIMER_OR_CAP,
+                    BoosterActionKind.LOCKED_OUT -> MaterialTheme.colorScheme.onTertiary
+                    BoosterActionKind.HOLD_CHARGING -> MaterialTheme.colorScheme.onPrimary
+                }
+                val cardBg = when (timing.actionKind) {
+                    BoosterActionKind.ACTIVATE_NOW -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.52f)
+                    BoosterActionKind.HOLD_AFTER_MOVE,
+                    BoosterActionKind.HOLD_TIMER_OR_CAP,
+                    BoosterActionKind.LOCKED_OUT -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.44f)
+                    BoosterActionKind.HOLD_CHARGING -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f)
+                }
+                val targetCost = (effectiveParams.boosterChargeTarget ?: BoosterCatalog.effectiveChargeCost(
+                    BoosterCatalog.findById(effectiveParams.activeBoosterId),
+                    effectiveParams
+                )).coerceAtLeast(1)
+                val chargeFraction = if (effectiveParams.isBoosterReady) {
+                    1f
+                } else {
+                    ((effectiveParams.boosterChargeCurrent ?: 0).toFloat() / targetCost.toFloat()).coerceIn(0f, 0.99f)
+                }
+                val progressText = timing.chargeProgressText ?: if (effectiveParams.isBoosterReady) {
+                    "Siap ($targetCost/$targetCost)"
+                } else {
+                    "?/$targetCost"
+                }
                 Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f))
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("home_booster_decision_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    color = cardBg,
+                    border = BorderStroke(1.5.dp, accentColor)
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = accentColor
+                            ) {
+                                Text(
+                                    text = decisionHeadline,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = pillContentColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.7f))
+                            ) {
+                                Text(
+                                    text = progressText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = accentColor,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        LinearProgressIndicator(
+                            progress = { chargeFraction },
+                            color = accentColor,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                        )
+
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -686,17 +871,18 @@ private fun Top3RecommendationsSection(
                             Icon(
                                 imageVector = Icons.Outlined.AutoAwesome,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
+                                tint = accentColor,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = eval.timingAdvice.shortChip,
+                                text = timing.shortChip,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.secondary
+                                fontWeight = FontWeight.SemiBold,
+                                color = accentColor
                             )
                         }
                         Text(
-                            text = eval.timingAdvice.detail,
+                            text = timing.detail,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -704,7 +890,8 @@ private fun Top3RecommendationsSection(
                             val statusTag = when {
                                 bt.missingRequirementWarning != null -> bt.missingRequirementWarning
                                 bt.isPreviewOnly -> "Preview"
-                                else -> "Siap"
+                                bt.isReadyToActivate -> "Target Siap"
+                                else -> "Tahan Setup"
                             }
                             Text(
                                 text = "Target ${bt.shortLabel} [$statusTag] — ${bt.detailReason}" +

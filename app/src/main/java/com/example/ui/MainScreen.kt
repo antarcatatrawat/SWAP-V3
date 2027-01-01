@@ -338,6 +338,8 @@ fun MainScreen(
                     onSelectErase = { viewModel.setManualBrushErase() },
                     onToggleBlocker = { viewModel.toggleManualBrushBlocker(it) },
                     onResetBoard = { viewModel.resetManualBoard() },
+                    onUndo = { viewModel.undoManualBoard() },
+                    canUndo = state.manualBoardUndoStack.isNotEmpty(),
                     onAdjustMoves = { d ->
                         viewModel.updateParams { p ->
                             val nextMoves = if (p.movesRemaining == null) 5 else (p.movesRemaining + d).coerceIn(0, 45)
@@ -384,6 +386,15 @@ fun MainScreen(
                     onRequestNotifications = onRequestNotificationPermission,
                     onFallbackManual = { viewModel.openSheet(ActiveSheet.MANUAL) },
                     onFallbackScreenshot = onPickScreenshot,
+                    onClose = { viewModel.closeSheet() }
+                )
+                ActiveSheet.AUDIT -> CalibrationAuditSheetContent(
+                    summary = state.auditSummary,
+                    benchmarkSummary = state.auditBenchmarkSummary,
+                    isBenchmarkRunning = state.isAuditBenchmarkRunning,
+                    isOptInEnabled = state.calibration.optInLocalDatasetLogging,
+                    onRefresh = { viewModel.refreshCalibrationAudit() },
+                    onRunBenchmark = { viewModel.runQuickAuditBenchmark() },
                     onClose = { viewModel.closeSheet() }
                 )
                 ActiveSheet.NONE -> Unit

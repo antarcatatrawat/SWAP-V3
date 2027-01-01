@@ -11,6 +11,7 @@ import com.example.capture.LiveCaptureSessionBus
 import com.example.capture.LiveCaptureState
 import com.example.engine.EvaluationResult
 import com.example.engine.MoveRecommendation
+import com.example.engine.OracleRegretSummary
 import com.example.engine.PairRecommendation
 import com.example.engine.PairRecommender
 import com.example.engine.RecommendationEngineV2
@@ -56,19 +57,22 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+import com.example.model.ContextualInputKind
+
 enum class ActiveSheet {
     NONE,
     GUIDE,
     CALIBRATION,
     MANUAL,
     PAIR,
-    PERMISSIONS
+    PERMISSIONS,
+    AUDIT
 }
 
 enum class SetupStep(val stepNumber: Int, val label: String) {
     MODE(1, "1. Mode"),
     MODIFIER(2, "2. Modifier"),
-    PAIR(3, "3. Booster & Perk")
+    PAIR(3, "3. Paket")
 }
 
 data class SetupWizardState(
@@ -107,6 +111,7 @@ data class AdvisorUiState(
     val testScreenshotStatus: String? = null,
     // Manual board editor state
     val manualBoard: BoardState = defaultStarterManualBoard(),
+    val manualBoardUndoStack: List<BoardState> = emptyList(),
     val manualBrushColor: PieceColor = PieceColor.BLUE,
     val manualBrushSpecial: SpecialType? = null,
     val manualBrushErase: Boolean = false,
@@ -116,7 +121,10 @@ data class AdvisorUiState(
     val pairLockedBoosterId: String? = null,
     val pairResults: List<PairRecommendation> = emptyList(),
     val selectedRecommendationRank: Int = 1,
-    val datasetStats: LocalDatasetStats = LocalDatasetStats()
+    val datasetStats: LocalDatasetStats = LocalDatasetStats(),
+    val auditSummary: CalibrationAuditSummary? = null,
+    val auditBenchmarkSummary: OracleRegretSummary? = null,
+    val isAuditBenchmarkRunning: Boolean = false
 )
 
 private fun expectedGridDimFor(params: EventParameters, superSizedGridSize: Int): Int {
@@ -163,28 +171,26 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val initialEntry = savedSetup?.officialModeId?.let { OfficialModeCatalog.findById(it) }
             ?: OfficialModeCatalog.findById("pvp_standard")
             ?: OfficialModeCatalog.allModes.first()
-        val initialTab = when {
-            initialEntry.isSoloEvent -> ModeCategoryTab.SOLO
-            initialEntry.isStudio -> ModeCategoryTab.STUDIO
-            initialEntry.isSpecialFormat -> ModeCategoryTab.SPECIAL_FORMAT
-            else -> ModeCategoryTab.DAILY
-        }
         val savedPerks = if (savedSetup?.perk1Id != null || savedSetup?.perk2Id != null) {
             savedSetup.perk1Id to savedSetup.perk2Id
         } else null
-        val initialParams = EventParameters(
+        val rawInitialParams = EventParameters(
             selectedOfficialModeId = initialEntry.id,
             mutationLabVariant = savedSetup?.mutationLabVariant ?: MutationLabVariant.SOLO,
             soloQuestSubModeId = savedSetup?.soloQuestSubModeId,
             activeModifiers = savedSetup?.modifiers ?: emptySet(),
+            activeMutations = savedSetup?.activeMutations ?: emptySet(),
             hotColor = savedSetup?.hotColor,
             energizedColors = savedSetup?.energizedColors ?: emptySet(),
             extraMoveMinMatch = savedSetup?.extraMoveMinMatch ?: 4,
+            activeTargetColumn = savedSetup?.activeTargetColumn,
+            totalRounds = savedSetup?.totalRounds ?: 5,
             activeBoosterId = savedSetup?.boosterId,
             selectedPerkIds = savedPerks,
             shieldActive = snap.inventory.shieldActive,
             stakesMultiplier = snap.inventory.stakesMultiplier
         )
+        val initialParams = sanitizeContextualParams(rawInitialParams, initialEntry, snap.superSizedGridSize)
         val initStrategy = StrategyProfileResolver.resolve(initialEntry.baseEngineMode, initialParams, initialEntry)
         val initialPairs = PairRecommender.recommend(
             mode = initialEntry.baseEngineMode,
@@ -194,23 +200,44 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             officialMode = initialEntry,
             maxResults = 3
         )
+        val liveNow = LiveCaptureSessionBus.state.value
+        val cfgNow = LiveCaptureSessionBus.config.value
+        val useLiveSession = liveNow.isServiceRunning
+        val activeEntry = if (useLiveSession) {
+            val liveModeId = liveNow.effectiveParams.selectedOfficialModeId ?: cfgNow.params.selectedOfficialModeId
+            liveModeId?.let { OfficialModeCatalog.findById(it) } ?: OfficialModeCatalog.defaultEntryFor(cfgNow.mode)
+        } else {
+            initialEntry
+        }
+        val activeTab = tabForEntry(activeEntry)
+        val activeParams = if (useLiveSession) liveNow.effectiveParams else initialParams
+        val activeDim = expectedGridDimFor(activeParams, snap.superSizedGridSize)
+        val effectivePaletteSize = if (useLiveSession) cfgNow.paletteSize else initStrategy.paletteSize
         _uiState.update {
             it.copy(
-                mode = initialEntry.baseEngineMode,
-                params = initialParams,
+                mode = activeEntry.baseEngineMode,
+                params = activeParams,
                 setupWizard = SetupWizardState(
                     currentStep = SetupStep.MODE,
-                    selectedTab = initialTab,
-                    selectedOfficialModeId = initialEntry.id
+                    selectedTab = activeTab,
+                    selectedOfficialModeId = activeEntry.id
                 ),
-                calibration = snap.copy(paletteSize = initStrategy.paletteSize),
+                manualBoard = if (activeDim != 7) defaultStarterManualBoard(activeDim) else it.manualBoard,
+                calibration = snap.copy(
+                    boardRows = activeDim,
+                    boardCols = activeDim,
+                    paletteSize = effectivePaletteSize
+                ),
                 showFairPlayDialog = !snap.fairPlayAcknowledged,
                 pairFilterOwned = snap.inventory.isConfigured,
                 pairResults = initialPairs,
-                datasetStats = datasetStore.stats()
+                datasetStats = datasetStore.stats(),
+                liveState = liveNow
             )
         }
-        syncConfigToBus(initialEntry.baseEngineMode, initialParams, snap.copy(paletteSize = initStrategy.paletteSize))
+        if (!useLiveSession) {
+            syncConfigToBus(initialEntry.baseEngineMode, initialParams, snap.copy(paletteSize = initStrategy.paletteSize))
+        }
 
         viewModelScope.launch {
             LiveCaptureSessionBus.state.collect { live ->
@@ -218,6 +245,12 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                 wasServiceRunning = live.isServiceRunning
                 _uiState.update { cur ->
                     val shouldUpdatePreview = live.lastCapturedBoard != null && cur.selectedFreezeCoord == null
+                    val isEditingWizard = !cur.setupWizard.isWizardCollapsed
+                    val overlayUnlockedAll = live.isServiceRunning &&
+                        !live.isAutoModePinned &&
+                        !live.isAutoLoadoutPinned &&
+                        live.wizardBaselineHash == null &&
+                        cur.setupWizard.canStartOverlay
                     val nextParams = if (justStopped) {
                         cur.params.copy(
                             currentScore = 0,
@@ -230,7 +263,7 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                             totalRounds = 5,
                             movesRemaining = null
                         )
-                    } else if (live.isServiceRunning) {
+                    } else if (live.isServiceRunning && !isEditingWizard) {
                         live.effectiveParams
                     } else {
                         cur.params
@@ -244,21 +277,28 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                             pairConfirmed = false,
                             isWizardCollapsed = true
                         )
-                    } else if (live.isServiceRunning) {
+                    } else if (live.isServiceRunning && !isEditingWizard) {
                         val liveModeId = live.effectiveParams.selectedOfficialModeId
                             ?: cur.setupWizard.selectedOfficialModeId
                         val liveEntry = OfficialModeCatalog.findById(liveModeId)
-                        val liveTab = when {
-                            liveEntry == null -> cur.setupWizard.selectedTab
-                            liveEntry.isSoloEvent -> ModeCategoryTab.SOLO
-                            liveEntry.isSpecialFormat -> ModeCategoryTab.SPECIAL_FORMAT
-                            liveEntry.isStudio -> ModeCategoryTab.STUDIO
-                            else -> ModeCategoryTab.DAILY
+                        val liveTab = liveEntry?.let(::tabForEntry) ?: cur.setupWizard.selectedTab
+                        if (overlayUnlockedAll) {
+                            cur.setupWizard.copy(
+                                currentStep = SetupStep.MODE,
+                                selectedTab = liveTab,
+                                selectedOfficialModeId = liveEntry?.id ?: cur.setupWizard.selectedOfficialModeId,
+                                modeConfirmed = false,
+                                modifierConfirmed = false,
+                                selectedPair = null,
+                                pairConfirmed = false,
+                                isWizardCollapsed = true
+                            )
+                        } else {
+                            cur.setupWizard.copy(
+                                selectedTab = liveTab,
+                                selectedOfficialModeId = liveEntry?.id ?: cur.setupWizard.selectedOfficialModeId
+                            )
                         }
-                        cur.setupWizard.copy(
-                            selectedTab = liveTab,
-                            selectedOfficialModeId = liveEntry?.id ?: cur.setupWizard.selectedOfficialModeId
-                        )
                     } else {
                         cur.setupWizard
                     }
@@ -285,21 +325,81 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             LiveCaptureSessionBus.config.collect { cfg ->
                 _uiState.update { cur ->
                     if (!cur.liveState.isServiceRunning) return@update cur
+                    val isEditingWizard = !cur.setupWizard.isWizardCollapsed
                     val nextCal = cur.calibration.copy(
                         roiPortrait = cfg.roi,
                         pipStrip = cfg.pipStrip,
-                        boardRows = cfg.rows,
-                        boardCols = cfg.cols,
+                        boardRows = if (isEditingWizard) cur.calibration.boardRows else cfg.rows,
+                        boardCols = if (isEditingWizard) cur.calibration.boardCols else cfg.cols,
                         superSizedGridSize = cfg.superSizedGridSize.coerceIn(8, 9),
                         autoTrackRoiEnabled = cfg.autoTrackRoiEnabled
                     )
-                    cur.copy(mode = cfg.mode, calibration = nextCal)
+                    cur.copy(
+                        mode = if (isEditingWizard) cur.mode else cfg.mode,
+                        calibration = nextCal
+                    )
                 }
             }
         }
     }
 
-    private fun syncConfigToBus(mode: GameMode, params: EventParameters, snap: CalibrationSnapshot) {
+    private fun tabForEntry(entry: com.example.model.OfficialModeEntry): ModeCategoryTab = when {
+        entry.isSoloEvent -> ModeCategoryTab.SOLO
+        entry.isStudio -> ModeCategoryTab.STUDIO
+        entry.isSpecialFormat -> ModeCategoryTab.SPECIAL_FORMAT
+        else -> ModeCategoryTab.DAILY
+    }
+
+    private fun sanitizeContextualParams(
+        params: EventParameters,
+        entry: com.example.model.OfficialModeEntry,
+        superSizedGridSize: Int
+    ): EventParameters {
+        val cleanSoloSub = if (entry.id == "solo_quest") params.soloQuestSubModeId else null
+        val cleanedMods = entry.overlappingModifierId?.let { params.activeModifiers - it }
+            ?: params.activeModifiers
+        val withMods = params.copy(
+            selectedOfficialModeId = entry.id,
+            activeModifiers = cleanedMods,
+            soloQuestSubModeId = cleanSoloSub
+        )
+        val requiredContext = buildSet {
+            addAll(entry.contextualInputs)
+            cleanedMods.forEach { modId ->
+                OfficialModifierCatalog.findById(modId)?.let { addAll(it.contextualInputs) }
+            }
+        }
+        val strategy = StrategyProfileResolver.resolve(entry.baseEngineMode, withMods, entry)
+        val activePalette = PieceColor.defaultForSize(strategy.paletteSize)
+        val expectedDim = expectedGridDimFor(withMods, superSizedGridSize)
+        val safeTotalRounds = withMods.totalRounds.coerceIn(1, 20)
+        val needsOxygen = entry.baseEngineMode == GameMode.COSMIC_RUSH ||
+            (entry.id == "solo_quest" && cleanSoloSub == "cosmic_rush")
+        return withMods.copy(
+            hotColor = if (ContextualInputKind.HOT_COLOR in requiredContext && withMods.hotColor in activePalette) {
+                withMods.hotColor
+            } else null,
+            energizedColors = if (ContextualInputKind.ENERGIZED_COLORS in requiredContext) {
+                withMods.energizedColors.filter { it in activePalette }.take(2).toSet()
+            } else emptySet(),
+            extraMoveMinMatch = withMods.extraMoveMinMatch.coerceIn(3, 6),
+            activeTargetColumn = if (ContextualInputKind.TARGET_COLUMN in requiredContext) {
+                withMods.activeTargetColumn?.takeIf { it in 0 until expectedDim }
+            } else null,
+            oxygenSeconds = if (needsOxygen) (withMods.oxygenSeconds ?: 40).coerceIn(1, 300) else null,
+            playerHp = if (strategy.isHpMode) (withMods.playerHp ?: 250).coerceIn(1, 9999) else null,
+            opponentHp = if (strategy.isHpMode) (withMods.opponentHp ?: 250).coerceIn(1, 9999) else null,
+            totalRounds = safeTotalRounds,
+            currentRound = withMods.currentRound.coerceIn(1, safeTotalRounds)
+        )
+    }
+
+    private fun syncConfigToBus(
+        mode: GameMode,
+        params: EventParameters,
+        snap: CalibrationSnapshot,
+        overrideLockedFields: Boolean = false
+    ) {
         val strategy = StrategyProfileResolver.resolve(mode, params)
         val safeSuper = snap.superSizedGridSize.coerceIn(8, 9)
         val expectedDim = expectedGridDimFor(params, safeSuper)
@@ -308,7 +408,7 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                 com.example.model.BoosterCatalog.findById(params.activeBoosterId)?.hasPowerUpVersion == true &&
                 params.activeBoosterId in snap.inventory.powerUpBoosterIds
         )
-        LiveCaptureSessionBus.updateConfig {
+        LiveCaptureSessionBus.updateConfig(overrideLockedFields = overrideLockedFields) {
             it.copy(
                 mode = mode,
                 params = effectiveParams,
@@ -331,7 +431,37 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
 
     fun openSheet(sheet: ActiveSheet) {
         if (sheet == ActiveSheet.PAIR) refreshPairRecommendations()
+        if (sheet == ActiveSheet.AUDIT) refreshCalibrationAudit()
         _uiState.update { it.copy(activeSheet = sheet) }
+    }
+
+    fun refreshCalibrationAudit() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ds = datasetStore.loadDataset()
+            val stats = datasetStore.stats()
+            val physics = LiveCaptureSessionBus.state.value.physicsAuditStats
+            val summary = CalibrationAuditCalculator.compute(ds, physics)
+            _uiState.update { it.copy(auditSummary = summary, datasetStats = stats) }
+        }
+    }
+
+    fun runQuickAuditBenchmark() {
+        if (_uiState.value.isAuditBenchmarkRunning) return
+        _uiState.update { it.copy(isAuditBenchmarkRunning = true) }
+        viewModelScope.launch(Dispatchers.Default) {
+            val result = runCatching { CalibrationAuditCalculator.runQuickOracleBenchmark() }.getOrNull()
+            _uiState.update {
+                it.copy(
+                    auditBenchmarkSummary = result ?: it.auditBenchmarkSummary,
+                    isAuditBenchmarkRunning = false,
+                    toastMessage = if (result != null) {
+                        "Uji cepat engine selesai."
+                    } else {
+                        "Uji cepat engine gagal dijalankan."
+                    }
+                )
+            }
+        }
     }
 
     fun openGuide(page: Int = 0) {
@@ -432,21 +562,34 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             ModifierId.FOUR_ROUNDS in cleanedMods -> 4
             ModifierId.SPRINT in cleanedMods || ModifierId.TRICKY_TRIPLES in cleanedMods -> 3
             ModifierId.SUPER_SPRINT in cleanedMods || ModifierId.TRIPLE_SPRINT in cleanedMods -> 2
+            entry.id == "match_rumble" -> 3
             entry.id == "win_by_rounds" || entry.id == "rounds_multiplier" -> 4
             else -> cur.params.totalRounds
         }
-        val prelimParams = cur.params.copy(
-            selectedOfficialModeId = entry.id,
-            activeModifiers = cleanedMods,
-            oxygenSeconds = if (baseMode == GameMode.COSMIC_RUSH || cur.params.soloQuestSubModeId == "cosmic_rush") cur.params.oxygenSeconds ?: 40 else null,
-            playerHp = if (entry.isHpMode || ModifierId.KNOCKOUT in cleanedMods) cur.params.playerHp ?: 250 else null,
-            opponentHp = if (entry.isHpMode || ModifierId.KNOCKOUT in cleanedMods) cur.params.opponentHp ?: 250 else null,
-            totalRounds = defaultRounds,
-            currentRound = cur.params.currentRound.coerceIn(1, defaultRounds)
+        val prelimParams = sanitizeContextualParams(
+            params = cur.params.copy(
+                selectedOfficialModeId = entry.id,
+                activeModifiers = cleanedMods,
+                totalRounds = defaultRounds,
+                currentRound = cur.params.currentRound.coerceIn(1, defaultRounds)
+            ),
+            entry = entry,
+            superSizedGridSize = cur.calibration.superSizedGridSize
         )
         val strategy = StrategyProfileResolver.resolve(baseMode, prelimParams, entry)
-        val nextSnap = store.update { it.copy(paletteSize = strategy.paletteSize) }
+        val expectedDim = expectedGridDimFor(prelimParams, cur.calibration.superSizedGridSize)
+        val nextSnap = store.update {
+            it.copy(
+                paletteSize = strategy.paletteSize,
+                boardRows = expectedDim,
+                boardCols = expectedDim
+            )
+        }
+        val nextManual = if (cur.manualBoard.rows != expectedDim || cur.manualBoard.cols != expectedDim) {
+            defaultStarterManualBoard(expectedDim)
+        } else cur.manualBoard
         val nextWizard = cur.setupWizard.copy(
+            selectedTab = tabForEntry(entry),
             selectedOfficialModeId = entry.id,
             modeConfirmed = false,
             modifierConfirmed = false,
@@ -459,7 +602,9 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                 mode = baseMode,
                 params = prelimParams,
                 setupWizard = nextWizard,
-                calibration = nextSnap
+                calibration = nextSnap,
+                manualBoard = nextManual,
+                manualBoardUndoStack = if (nextManual !== cur.manualBoard) emptyList() else it.manualBoardUndoStack
             )
         }
         syncConfigToBus(baseMode, prelimParams, nextSnap)
@@ -549,17 +694,38 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val cur = _uiState.value
         val entry = OfficialModeCatalog.findById(cur.setupWizard.selectedOfficialModeId)
             ?: OfficialModeCatalog.defaultEntryFor(cur.mode)
-        val nextParams = cur.params.copy(
-            activeModifiers = emptySet(),
-            playerHp = if (entry.isHpMode) cur.params.playerHp ?: 250 else null,
-            opponentHp = if (entry.isHpMode) cur.params.opponentHp ?: 250 else null
+        val defaultRounds = when (entry.id) {
+            "match_rumble" -> 3
+            "win_by_rounds", "rounds_multiplier" -> 4
+            else -> 5
+        }
+        val nextParams = sanitizeContextualParams(
+            params = cur.params.copy(
+                activeModifiers = emptySet(),
+                totalRounds = defaultRounds,
+                currentRound = cur.params.currentRound.coerceIn(1, defaultRounds)
+            ),
+            entry = entry,
+            superSizedGridSize = cur.calibration.superSizedGridSize
         )
         val strategy = StrategyProfileResolver.resolve(cur.mode, nextParams, entry)
-        val nextSnap = store.update { it.copy(paletteSize = strategy.paletteSize) }
+        val expectedDim = expectedGridDimFor(nextParams, cur.calibration.superSizedGridSize)
+        val nextSnap = store.update {
+            it.copy(
+                paletteSize = strategy.paletteSize,
+                boardRows = expectedDim,
+                boardCols = expectedDim
+            )
+        }
+        val nextManual = if (cur.manualBoard.rows != expectedDim || cur.manualBoard.cols != expectedDim) {
+            defaultStarterManualBoard(expectedDim)
+        } else cur.manualBoard
         _uiState.update {
             it.copy(
                 params = nextParams,
                 calibration = nextSnap,
+                manualBoard = nextManual,
+                manualBoardUndoStack = if (nextManual !== cur.manualBoard) emptyList() else it.manualBoardUndoStack,
                 setupWizard = it.setupWizard.copy(
                     modeConfirmed = true,
                     modifierConfirmed = true,
@@ -609,6 +775,9 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             hotColor = nextParams.hotColor,
             energizedColors = nextParams.energizedColors,
             extraMoveMinMatch = nextParams.extraMoveMinMatch,
+            activeTargetColumn = nextParams.activeTargetColumn,
+            activeMutations = nextParams.activeMutations,
+            totalRounds = nextParams.totalRounds,
             mutationLabVariant = nextParams.mutationLabVariant,
             soloQuestSubModeId = nextParams.soloQuestSubModeId
         )
@@ -624,10 +793,10 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                     pairConfirmed = true,
                     isWizardCollapsed = true
                 ),
-                toastMessage = "Setup dikonfirmasi (${pair.booster.name}). Siap dipakai saat overlay berjalan."
+                toastMessage = "Setup dikonfirmasi (${pair.booster.name}). Terkunci penuh saat overlay berjalan."
             )
         }
-        syncConfigToBus(cur.mode, nextParams, nextSnap)
+        syncConfigToBus(cur.mode, nextParams, nextSnap, overrideLockedFields = true)
         LiveCaptureSessionBus.lockWizardBaseline(cur.mode, nextParams)
         reEvaluateCurrentPreview()
     }
@@ -637,52 +806,87 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val saved = cur.calibration.lastSetupSnapshot ?: return
         val entry = OfficialModeCatalog.findById(saved.officialModeId)
             ?: OfficialModeCatalog.defaultEntryFor(cur.mode)
-        val tab = when {
-            entry.isSoloEvent -> ModeCategoryTab.SOLO
-            entry.isStudio -> ModeCategoryTab.STUDIO
-            entry.isSpecialFormat -> ModeCategoryTab.SPECIAL_FORMAT
-            else -> ModeCategoryTab.DAILY
-        }
+        val tab = tabForEntry(entry)
         val cleanedMods = entry.overlappingModifierId?.let { saved.modifiers - it } ?: saved.modifiers
         val savedPerks = if (saved.perk1Id != null || saved.perk2Id != null) {
             saved.perk1Id to saved.perk2Id
         } else null
-        val nextParams = cur.params.copy(
-            selectedOfficialModeId = entry.id,
-            mutationLabVariant = saved.mutationLabVariant,
-            soloQuestSubModeId = saved.soloQuestSubModeId,
-            activeModifiers = cleanedMods,
-            hotColor = saved.hotColor,
-            energizedColors = saved.energizedColors,
-            extraMoveMinMatch = saved.extraMoveMinMatch,
-            activeBoosterId = saved.boosterId,
-            selectedPerkIds = savedPerks,
-            oxygenSeconds = if (entry.baseEngineMode == GameMode.COSMIC_RUSH || saved.soloQuestSubModeId == "cosmic_rush") cur.params.oxygenSeconds ?: 40 else null,
-            playerHp = if (entry.isHpMode || ModifierId.KNOCKOUT in cleanedMods) cur.params.playerHp ?: 250 else null,
-            opponentHp = if (entry.isHpMode || ModifierId.KNOCKOUT in cleanedMods) cur.params.opponentHp ?: 250 else null
+        val restoredRounds = saved.totalRounds ?: when {
+            ModifierId.FIVE_ROUNDS in cleanedMods -> 5
+            ModifierId.FOUR_ROUNDS in cleanedMods -> 4
+            ModifierId.SPRINT in cleanedMods || ModifierId.TRICKY_TRIPLES in cleanedMods -> 3
+            ModifierId.SUPER_SPRINT in cleanedMods || ModifierId.TRIPLE_SPRINT in cleanedMods -> 2
+            entry.id == "match_rumble" -> 3
+            entry.id == "win_by_rounds" || entry.id == "rounds_multiplier" -> 4
+            else -> cur.params.totalRounds
+        }
+        val nextParams = sanitizeContextualParams(
+            params = cur.params.copy(
+                selectedOfficialModeId = entry.id,
+                mutationLabVariant = saved.mutationLabVariant,
+                soloQuestSubModeId = saved.soloQuestSubModeId,
+                activeModifiers = cleanedMods,
+                activeMutations = saved.activeMutations,
+                hotColor = saved.hotColor,
+                energizedColors = saved.energizedColors,
+                extraMoveMinMatch = saved.extraMoveMinMatch,
+                activeTargetColumn = saved.activeTargetColumn,
+                totalRounds = restoredRounds,
+                activeBoosterId = saved.boosterId,
+                selectedPerkIds = savedPerks
+            ),
+            entry = entry,
+            superSizedGridSize = cur.calibration.superSizedGridSize
         )
         val strategy = StrategyProfileResolver.resolve(entry.baseEngineMode, nextParams, entry)
-        val nextSnap = store.update { it.copy(paletteSize = strategy.paletteSize) }
+        val expectedDim = expectedGridDimFor(nextParams, cur.calibration.superSizedGridSize)
+        val nextSnap = store.update {
+            it.copy(
+                paletteSize = strategy.paletteSize,
+                boardRows = expectedDim,
+                boardCols = expectedDim
+            )
+        }
+        val nextManual = if (cur.manualBoard.rows != expectedDim || cur.manualBoard.cols != expectedDim) {
+            defaultStarterManualBoard(expectedDim)
+        } else cur.manualBoard
+        val pairs = PairRecommender.recommend(
+            mode = entry.baseEngineMode,
+            params = nextParams,
+            inventory = nextSnap.inventory,
+            filterByInventory = cur.pairFilterOwned,
+            lockedBoosterId = cur.pairLockedBoosterId,
+            maxResults = 3,
+            officialMode = entry
+        )
+        val matchingPair = pairs.firstOrNull { pair ->
+            pair.booster.id == nextParams.activeBoosterId &&
+                nextParams.selectedPerkIds?.let { (p1, p2) ->
+                    pair.perk1.id == p1 && pair.perk2.id == p2
+                } == true
+        }
         _uiState.update {
             it.copy(
                 mode = entry.baseEngineMode,
                 params = nextParams,
                 calibration = nextSnap,
+                manualBoard = nextManual,
+                manualBoardUndoStack = if (nextManual !== cur.manualBoard) emptyList() else it.manualBoardUndoStack,
+                pairResults = pairs,
                 setupWizard = SetupWizardState(
-                    currentStep = SetupStep.MODE,
+                    currentStep = SetupStep.PAIR,
                     selectedTab = tab,
                     selectedOfficialModeId = entry.id,
-                    modeConfirmed = false,
-                    modifierConfirmed = false,
-                    selectedPair = null,
+                    modeConfirmed = true,
+                    modifierConfirmed = true,
+                    selectedPair = matchingPair,
                     pairConfirmed = false,
                     isWizardCollapsed = false
                 ),
-                toastMessage = "Setup terakhir dimuat (${entry.displayName}). Konfirmasi langkah 1–3."
+                toastMessage = "Setup terakhir dimuat (${entry.displayName}). Konfirmasi paket di Langkah 3."
             )
         }
         syncConfigToBus(entry.baseEngineMode, nextParams, nextSnap)
-        refreshPairRecommendations()
         reEvaluateCurrentPreview()
     }
 
@@ -717,6 +921,24 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun resetManualSetupToAuto() {
+        LiveCaptureSessionBus.resetModeToAuto()
+        LiveCaptureSessionBus.resetLoadoutToAuto()
+        _uiState.update {
+            it.copy(
+                setupWizard = it.setupWizard.copy(
+                    currentStep = SetupStep.MODE,
+                    modeConfirmed = false,
+                    modifierConfirmed = false,
+                    selectedPair = null,
+                    pairConfirmed = false,
+                    isWizardCollapsed = true
+                ),
+                toastMessage = "Kunci setup manual dilepas — kembali ke deteksi otomatis."
+            )
+        }
+    }
+
     private fun applyModifiersAndInvalidate(
         cur: AdvisorUiState,
         nextMods: Set<ModifierId>,
@@ -729,21 +951,33 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             ModifierId.SUPER_SPRINT in nextMods || ModifierId.TRIPLE_SPRINT in nextMods -> 2
             else -> cur.params.totalRounds
         }
-        val prelim = cur.params.copy(
-            activeModifiers = nextMods,
-            totalRounds = nextRounds,
-            currentRound = cur.params.currentRound.coerceIn(1, nextRounds)
+        val nextParams = sanitizeContextualParams(
+            params = cur.params.copy(
+                activeModifiers = nextMods,
+                totalRounds = nextRounds,
+                currentRound = cur.params.currentRound.coerceIn(1, nextRounds)
+            ),
+            entry = entry,
+            superSizedGridSize = cur.calibration.superSizedGridSize
         )
-        val strategy = StrategyProfileResolver.resolve(cur.mode, prelim, entry)
-        val nextParams = prelim.copy(
-            playerHp = if (strategy.isHpMode) prelim.playerHp ?: 250 else null,
-            opponentHp = if (strategy.isHpMode) prelim.opponentHp ?: 250 else null
-        )
-        val nextSnap = store.update { it.copy(paletteSize = strategy.paletteSize) }
+        val strategy = StrategyProfileResolver.resolve(cur.mode, nextParams, entry)
+        val expectedDim = expectedGridDimFor(nextParams, cur.calibration.superSizedGridSize)
+        val nextSnap = store.update {
+            it.copy(
+                paletteSize = strategy.paletteSize,
+                boardRows = expectedDim,
+                boardCols = expectedDim
+            )
+        }
+        val nextManual = if (cur.manualBoard.rows != expectedDim || cur.manualBoard.cols != expectedDim) {
+            defaultStarterManualBoard(expectedDim)
+        } else cur.manualBoard
         _uiState.update {
             it.copy(
                 params = nextParams,
                 calibration = nextSnap,
+                manualBoard = nextManual,
+                manualBoardUndoStack = if (nextManual !== cur.manualBoard) emptyList() else it.manualBoardUndoStack,
                 setupWizard = it.setupWizard.copy(
                     modifierConfirmed = false,
                     selectedPair = null,
@@ -777,9 +1011,10 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
 
     fun updateParams(transform: (EventParameters) -> EventParameters) {
         val cur = _uiState.value
-        val nextParams = transform(cur.params)
+        val prev = cur.params
+        val nextParams = transform(prev)
         val strategy = StrategyProfileResolver.resolve(cur.mode, nextParams)
-        val physicalChanged = nextParams.physicalModifierHash() != cur.params.physicalModifierHash()
+        val physicalChanged = nextParams.physicalModifierHash() != prev.physicalModifierHash()
         _uiState.update {
             it.copy(
                 params = nextParams,
@@ -790,7 +1025,31 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                 }
             )
         }
-        syncConfigToBus(cur.mode, nextParams, cur.calibration.copy(paletteSize = strategy.paletteSize))
+        syncConfigToBus(
+            mode = cur.mode,
+            params = nextParams,
+            snap = cur.calibration.copy(paletteSize = strategy.paletteSize),
+            overrideLockedFields = true
+        )
+        if (cur.liveState.isServiceRunning) {
+            LiveCaptureSessionBus.applyManualHudLocks(
+                scoreLocked = nextParams.currentScore != prev.currentScore,
+                targetLocked = nextParams.targetScore != prev.targetScore,
+                opponentScoreLocked = nextParams.opponentScore != prev.opponentScore,
+                hpLocked = nextParams.playerHp != prev.playerHp || nextParams.opponentHp != prev.opponentHp,
+                timerLocked = nextParams.turnSecondsRemaining != prev.turnSecondsRemaining ||
+                    nextParams.oxygenSeconds != prev.oxygenSeconds,
+                movesLocked = nextParams.movesRemaining != prev.movesRemaining,
+                boosterLocked = nextParams.isBoosterReady != prev.isBoosterReady
+            )
+            if (nextParams.activeBoosterId != prev.activeBoosterId || nextParams.selectedPerkIds != prev.selectedPerkIds) {
+                LiveCaptureSessionBus.pinManualLoadout(
+                    boosterId = nextParams.activeBoosterId,
+                    perk1Id = nextParams.selectedPerkIds?.first,
+                    perk2Id = nextParams.selectedPerkIds?.second
+                )
+            }
+        }
         refreshPairRecommendations()
         reEvaluateCurrentPreview()
     }
@@ -837,8 +1096,9 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val modeId = cur.params.selectedOfficialModeId
             ?: OfficialModeCatalog.defaultEntryFor(cur.mode).id
         val dim = expectedGridDimFor(cur.params, cur.calibration.superSizedGridSize)
+        val existing = cur.calibration.quickPresets.firstOrNull { it.label.equals(clean, ignoreCase = true) }
         val preset = QuickPreset(
-            id = "usr_${System.currentTimeMillis()}",
+            id = existing?.id ?: "usr_${System.currentTimeMillis()}",
             label = clean,
             officialModeId = modeId,
             boosterId = cur.params.activeBoosterId,
@@ -847,15 +1107,20 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             gridDim = dim,
             modifiers = cur.params.activeModifiers,
             hotColor = cur.params.hotColor,
-            totalRounds = cur.params.totalRounds
+            totalRounds = cur.params.totalRounds,
+            mutationLabVariant = cur.params.mutationLabVariant,
+            soloQuestSubModeId = cur.params.soloQuestSubModeId,
+            energizedColors = cur.params.energizedColors,
+            extraMoveMinMatch = cur.params.extraMoveMinMatch
         )
         val next = store.update { snap ->
-            snap.copy(quickPresets = (listOf(preset) + snap.quickPresets).take(com.example.model.CalibrationJsonCodec.MAX_QUICK_PRESETS))
+            val deduped = snap.quickPresets.filterNot { it.label.equals(clean, ignoreCase = true) }
+            snap.copy(quickPresets = (listOf(preset) + deduped).take(com.example.model.CalibrationJsonCodec.MAX_QUICK_PRESETS))
         }
         _uiState.update {
             it.copy(
                 calibration = next,
-                toastMessage = "Preset '$clean' disimpan"
+                toastMessage = if (existing != null) "Preset '$clean' diperbarui" else "Preset '$clean' disimpan"
             )
         }
     }
@@ -863,12 +1128,21 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
     fun applyQuickPreset(preset: QuickPreset) {
         val entry = OfficialModeCatalog.findById(preset.officialModeId) ?: return
         val cur = _uiState.value
-        val isSuperSized = entry.id == "super_sized" || ModifierId.SUPER_SIZED in preset.modifiers
+        val cleanedMods = entry.overlappingModifierId?.let { preset.modifiers - it } ?: preset.modifiers
+        val isSuperSized = entry.id == "super_sized" || ModifierId.SUPER_SIZED in cleanedMods
         val targetDim = if (isSuperSized) preset.gridDim.coerceIn(8, 9) else 7
         val nextSuper = if (isSuperSized) targetDim else cur.calibration.superSizedGridSize
+        val nextRounds = preset.totalRounds?.coerceIn(1, 20) ?: when {
+            ModifierId.FIVE_ROUNDS in cleanedMods -> 5
+            ModifierId.FOUR_ROUNDS in cleanedMods -> 4
+            ModifierId.SPRINT in cleanedMods || ModifierId.TRICKY_TRIPLES in cleanedMods -> 3
+            ModifierId.SUPER_SPRINT in cleanedMods || ModifierId.TRIPLE_SPRINT in cleanedMods -> 2
+            entry.id == "win_by_rounds" || entry.id == "rounds_multiplier" -> 4
+            else -> cur.params.totalRounds
+        }
         val nextParams = cur.params.copy(
             selectedOfficialModeId = entry.id,
-            activeModifiers = preset.modifiers,
+            activeModifiers = cleanedMods,
             activeBoosterId = preset.boosterId,
             isBoosterReady = false,
             selectedPerkIds = if (preset.perk1Id != null || preset.perk2Id != null) {
@@ -877,7 +1151,17 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             perk1Available = true,
             perk2Available = true,
             hotColor = preset.hotColor,
-            totalRounds = preset.totalRounds?.coerceIn(1, 20) ?: cur.params.totalRounds
+            energizedColors = preset.energizedColors,
+            extraMoveMinMatch = preset.extraMoveMinMatch.coerceIn(3, 6),
+            mutationLabVariant = preset.mutationLabVariant,
+            soloQuestSubModeId = preset.soloQuestSubModeId,
+            oxygenSeconds = if (entry.baseEngineMode == GameMode.COSMIC_RUSH || preset.soloQuestSubModeId == "cosmic_rush") {
+                cur.params.oxygenSeconds ?: 40
+            } else null,
+            playerHp = if (entry.isHpMode || ModifierId.KNOCKOUT in cleanedMods) cur.params.playerHp ?: 250 else null,
+            opponentHp = if (entry.isHpMode || ModifierId.KNOCKOUT in cleanedMods) cur.params.opponentHp ?: 250 else null,
+            totalRounds = nextRounds,
+            currentRound = cur.params.currentRound.coerceIn(1, nextRounds)
         )
         val strategy = StrategyProfileResolver.resolve(entry.baseEngineMode, nextParams, entry)
         val nextSnap = store.update { snap ->
@@ -894,6 +1178,9 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             entry.isSpecialFormat -> ModeCategoryTab.SPECIAL_FORMAT
             else -> ModeCategoryTab.DAILY
         }
+        val nextManual = if (cur.manualBoard.rows != targetDim || cur.manualBoard.cols != targetDim) {
+            defaultStarterManualBoard(targetDim)
+        } else cur.manualBoard
         _uiState.update {
             it.copy(
                 mode = entry.baseEngineMode,
@@ -902,17 +1189,23 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                 setupWizard = it.setupWizard.copy(
                     selectedTab = wizardTab,
                     selectedOfficialModeId = entry.id,
+                    modeConfirmed = true,
+                    modifierConfirmed = true,
                     selectedPair = null,
                     pairConfirmed = false
                 ),
-                manualBoard = if (it.manualBoard.rows != targetDim || it.manualBoard.cols != targetDim) {
-                    defaultStarterManualBoard(targetDim)
-                } else it.manualBoard,
+                manualBoard = nextManual,
+                manualBoardUndoStack = if (nextManual !== cur.manualBoard) emptyList() else it.manualBoardUndoStack,
                 toastMessage = "Preset '${preset.label}' diterapkan"
             )
         }
         syncConfigToBus(entry.baseEngineMode, nextParams, nextSnap)
-        LiveCaptureSessionBus.pinManualMode(entry.baseEngineMode, entry.id)
+        if (LiveCaptureSessionBus.state.value.isServiceRunning) {
+            LiveCaptureSessionBus.pinManualMode(entry.baseEngineMode, entry.id)
+            if (preset.boosterId != null || preset.perk1Id != null || preset.perk2Id != null) {
+                LiveCaptureSessionBus.pinManualLoadout(preset.boosterId, preset.perk1Id, preset.perk2Id)
+            }
+        }
         refreshPairRecommendations()
         reEvaluateCurrentPreview()
     }
@@ -1095,7 +1388,8 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                 assistOption = cur.calibration.assistOption,
                 currentProfile = cur.previewProfile,
                 enableSpecialDetector = cur.calibration.killSwitch.enableSpecialDetector,
-                detectMushrooms = strategy.mushroomsEnabled
+                detectMushrooms = strategy.mushroomsEnabled,
+                enableSpecialCrossCheck = cur.calibration.killSwitch.enableSpecialCrossCheck
             )
 
             val nextParams = if (strategy.hasMoveLimit && pipReading != null && pipReading.confidence >= 0.65f) {
@@ -1156,7 +1450,21 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val cur = _uiState.value
         val board = cur.previewBoard ?: return
         val detail = cur.previewDetails.firstOrNull { it.coord == coord }
-        val updatedBoard = board.withCell(coord.row, coord.col, CellContent.ColorPiece(correctedColor, confidence = 1f))
+        val existingCell = board.cellAt(coord.row, coord.col)
+        val correctedCell = when (existingCell) {
+            is CellContent.SpecialPiece -> existingCell.copy(
+                baseColor = correctedColor,
+                confidence = 1f,
+                uncertainKind = false
+            )
+            is CellContent.ColorPiece -> existingCell.copy(
+                color = correctedColor,
+                confidence = 1f,
+                uncertainKind = false
+            )
+            else -> CellContent.ColorPiece(correctedColor, confidence = 1f)
+        }
+        val updatedBoard = board.withCell(coord.row, coord.col, correctedCell)
 
         var updatedCal = cur.calibration
         var nextStats = cur.datasetStats
@@ -1252,6 +1560,7 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val dim = expectedGridDimFor(cur.params, cur.calibration.superSizedGridSize)
         _uiState.update {
             it.copy(
+                manualBoardUndoStack = (it.manualBoardUndoStack + it.manualBoard).takeLast(20),
                 manualBoard = defaultStarterManualBoard(dim),
                 toastMessage = "Papan manual dikembalikan ke pola awal (${dim}×${dim})"
             )
@@ -1273,7 +1582,23 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             )
         }
         val nextBoard = cur.manualBoard.withCell(coord.row, coord.col, content)
-        _uiState.update { it.copy(manualBoard = nextBoard) }
+        if (nextBoard == cur.manualBoard) return
+        _uiState.update {
+            it.copy(
+                manualBoardUndoStack = (it.manualBoardUndoStack + cur.manualBoard).takeLast(20),
+                manualBoard = nextBoard
+            )
+        }
+    }
+
+    fun undoManualBoard() {
+        _uiState.update { st ->
+            val previous = st.manualBoardUndoStack.lastOrNull() ?: return@update st
+            st.copy(
+                manualBoard = previous,
+                manualBoardUndoStack = st.manualBoardUndoStack.dropLast(1)
+            )
+        }
     }
 
     fun focusFirstUncertainCell() {
@@ -1291,6 +1616,7 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val src = cur.previewBoard ?: return
         _uiState.update {
             it.copy(
+                manualBoardUndoStack = (it.manualBoardUndoStack + it.manualBoard).takeLast(20),
                 manualBoard = src,
                 toastMessage = "Papan preview (${src.rows}×${src.cols}) disalin ke editor manual"
             )
@@ -1299,12 +1625,18 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
 
     fun evaluateManualBoard() {
         val board = _uiState.value.manualBoard
+        val unknownTooHigh = board.unknownRatio() > com.example.model.BoardStabilityThresholds.MAX_READABLE_UNKNOWN_RATIO
         _uiState.update {
             it.copy(
                 previewBoard = board,
                 previewDetails = emptyList(),
                 selectedFreezeCoord = null,
-                activeSheet = ActiveSheet.NONE
+                activeSheet = ActiveSheet.NONE,
+                toastMessage = if (unknownTooHigh) {
+                    "Terlalu banyak sel kosong/ragu (${(board.unknownRatio() * 100).toInt()}%). Lengkapi papan terlebih dahulu."
+                } else {
+                    it.toastMessage
+                }
             )
         }
         evaluateBoardAsync(board)

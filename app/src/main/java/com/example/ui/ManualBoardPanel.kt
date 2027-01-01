@@ -38,6 +38,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.CellContent
 import com.example.model.CellCoord
+import com.example.model.ModifierId
+import com.example.model.OfficialModeCatalog
 import com.example.model.PieceColor
 import com.example.model.SpecialType
 import com.example.vision.ColorProfileKind
@@ -55,6 +57,8 @@ fun ManualBoardPanel(
     onSelectErase: () -> Unit,
     onToggleBlocker: (String) -> Unit = {},
     onResetBoard: () -> Unit,
+    onUndo: () -> Unit = {},
+    canUndo: Boolean = false,
     onAdjustMoves: (Int) -> Unit,
     onAdjustTarget: (Int) -> Unit,
     onCompute: () -> Unit,
@@ -64,6 +68,14 @@ fun ManualBoardPanel(
 ) {
     val isAssist = state.previewProfile == ColorProfileKind.ASSIST
     val board = state.manualBoard
+    val selectedMode = OfficialModeCatalog.findById(state.params.selectedOfficialModeId)
+    val paletteSize = when {
+        ModifierId.SEVEN_COLORS in state.params.activeModifiers -> 7
+        ModifierId.FIVE_COLORS in state.params.activeModifiers ||
+            selectedMode?.overlappingModifierId == ModifierId.FIVE_COLORS -> 5
+        else -> 6
+    }
+    val activePalette = PieceColor.defaultForSize(paletteSize)
 
     Column(
         modifier = Modifier
@@ -74,19 +86,19 @@ fun ManualBoardPanel(
     ) {
         Text("Editor Papan Manual", style = MaterialTheme.typography.headlineSmall)
         Text(
-            text = "Pilih kuas warna atau special lalu ketuk sel untuk menyusun papan secara akurat.",
+            text = "Pilih kuas warna ($paletteSize warna aktif) atau special lalu ketuk sel untuk menyusun papan secara akurat.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        // Color brush row
+        // Color brush row (scoped to active 5/6/7-color palette)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            PieceColor.entries.forEach { color ->
+            activePalette.forEach { color ->
                 val selected = !state.manualBrushErase && state.manualBrushSpecial == null && state.manualBrushColor == color
                 val bg = Color(color.previewArgb(isAssist))
                 val ink = if (color == PieceColor.YELLOW || color == PieceColor.WHITE) MaterialTheme.colorScheme.onPrimary else Color.White
@@ -267,6 +279,11 @@ fun ManualBoardPanel(
                         }
                         val ink = when (cell) {
                             is CellContent.ColorPiece -> if (cell.color == PieceColor.YELLOW || cell.color == PieceColor.WHITE) MaterialTheme.colorScheme.onPrimary else Color.White
+                            is CellContent.SpecialPiece -> when (cell.baseColor) {
+                                PieceColor.YELLOW, PieceColor.WHITE -> MaterialTheme.colorScheme.onPrimary
+                                null -> MaterialTheme.colorScheme.onSurface
+                                else -> Color.White
+                            }
                             else -> MaterialTheme.colorScheme.onSurface
                         }
                         val blocker = when (cell) {
@@ -343,14 +360,29 @@ fun ManualBoardPanel(
             )
         }
 
-        OutlinedButton(
-            onClick = onResetBoard,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .testTag("manual_reset_board_button")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Reset Papan (${board.rows}×${board.cols})")
+            OutlinedButton(
+                onClick = onUndo,
+                enabled = canUndo,
+                modifier = Modifier
+                    .weight(0.9f)
+                    .height(48.dp)
+                    .testTag("manual_undo_button")
+            ) {
+                Text("Undo")
+            }
+            OutlinedButton(
+                onClick = onResetBoard,
+                modifier = Modifier
+                    .weight(1.4f)
+                    .height(48.dp)
+                    .testTag("manual_reset_board_button")
+            ) {
+                Text("Reset Papan (${board.rows}×${board.cols})")
+            }
         }
 
         Row(

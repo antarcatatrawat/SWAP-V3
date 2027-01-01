@@ -70,6 +70,17 @@ data class LiveCaptureConfig(
     val powerUpBoosterIds: Set<String> = emptySet()
 )
 
+data class LivePhysicsAuditStats(
+    val consistentCount: Int = 0,
+    val mismatchCount: Int = 0,
+    val lastPrecision: Float = 1f,
+    val flaggedCoords: List<CellCoord> = emptyList(),
+    val totalFlaggedFalseBlockers: Int = 0,
+    val totalFlaggedFalseSpecials: Int = 0
+) {
+    val totalAudits: Int get() = consistentCount + mismatchCount
+}
+
 data class LiveCaptureState(
     val status: CaptureStatus = CaptureStatus.IDLE,
     val isServiceRunning: Boolean = false,
@@ -115,6 +126,7 @@ data class LiveCaptureState(
     val matchLockToastText: String? = null,
     val matchLockToastUntilMs: Long = 0L,
     val unlockMatchTrigger: Long = 0L,
+    val manualPinSyncTrigger: Long = 0L,
     val perk1ManualState: Pair<Long, Boolean>? = null,
     val perk2ManualState: Pair<Long, Boolean>? = null,
     val isBarMinimized: Boolean = false,
@@ -122,7 +134,8 @@ data class LiveCaptureState(
     val isBoardFrozenForCorrection: Boolean = false,
     val selectedOverlayCell: CellCoord? = null,
     val boosterTargetHysteresis: com.example.engine.BoosterTargetHysteresis? = null,
-    val selectedRecommendationRank: Int = 1
+    val selectedRecommendationRank: Int = 1,
+    val physicsAuditStats: LivePhysicsAuditStats = LivePhysicsAuditStats()
 )
 
 /**
@@ -158,36 +171,108 @@ object LiveCaptureSessionBus {
         31 * params.physicalModifierHash() + mode.ordinal
 
     fun lockWizardBaseline(mode: GameMode, params: EventParameters) {
-        val sig = setupSignature(params, mode)
         val entry = params.selectedOfficialModeId?.let { com.example.model.OfficialModeCatalog.findById(it) }
             ?: com.example.model.OfficialModeCatalog.defaultEntryFor(mode)
+        val cleanedMods = entry.overlappingModifierId?.let { params.activeModifiers - it } ?: params.activeModifiers
+        val pinnedParams = params.copy(
+            selectedOfficialModeId = entry.id,
+            activeModifiers = cleanedMods
+        )
+        val strategy = com.example.engine.StrategyProfileResolver.resolve(mode, pinnedParams, entry)
+        val isSuperSized = com.example.model.ModifierId.SUPER_SIZED in cleanedMods || entry.id == "super_sized"
+        _config.update { c ->
+            val dim = if (isSuperSized) c.superSizedGridSize.coerceIn(8, 9) else 7
+            c.copy(
+                mode = entry.baseEngineMode,
+                rows = dim,
+                cols = dim,
+                paletteSize = strategy.paletteSize,
+                params = pinnedParams.copy(
+                    activeBoosterIsPowerUp = pinnedParams.activeBoosterId != null &&
+                        com.example.model.BoosterCatalog.findById(pinnedParams.activeBoosterId)?.hasPowerUpVersion == true &&
+                        pinnedParams.activeBoosterId in c.powerUpBoosterIds
+                )
+            )
+        }
+        val sig = setupSignature(pinnedParams, entry.baseEngineMode)
         val setupModeClass = ModeClassification(
-            mode = mode,
+            mode = entry.baseEngineMode,
             officialModeId = entry.id,
             displayName = entry.displayName,
             categoryGroup = entry.categoryGroup,
             confidencePercent = 100,
             status = ModeConfidenceStatus.CONFIDENT,
-            signals = listOf("Setup Dikonfirmasi"),
+            signals = listOf("Setup Manual Penuh"),
             isManuallyPinned = true,
             lockedByLobby = true,
-            reasoning = "Mode dikunci dari konfirmasi setup."
+            detectedModifierIds = cleanedMods,
+            reasoning = "Mode, modifier, dan loadout dikunci penuh dari Setup Manual."
         )
+        val booster = com.example.model.BoosterCatalog.findById(pinnedParams.activeBoosterId)
+        val p1 = com.example.model.PerkCatalog.findById(pinnedParams.selectedPerkIds?.first)
+        val p2 = com.example.model.PerkCatalog.findById(pinnedParams.selectedPerkIds?.second)
+        val hasLoadout = booster != null || p1 != null || p2 != null
+        val powerUpIds = _config.value.powerUpBoosterIds
+        val finalParams = pinnedParams.copy(
+            activeBoosterIsPowerUp = booster != null && booster.hasPowerUpVersion && booster.id in powerUpIds,
+            boosterTierHint = booster?.tier ?: pinnedParams.boosterTierHint
+        )
+        val nowNano = System.nanoTime()
         _state.update { s ->
+            val setupLoadoutDet = if (hasLoadout) {
+                com.example.vision.LoadoutDetection(
+                    booster = com.example.vision.DetectedItem(
+                        booster,
+                        if (booster != null) 100 else 0,
+                        if (booster != null) ModeConfidenceStatus.CONFIDENT else ModeConfidenceStatus.UNKNOWN,
+                        if (booster != null) "Setup Manual" else ""
+                    ),
+                    perk1 = com.example.vision.DetectedItem(
+                        p1,
+                        if (p1 != null) 100 else 0,
+                        if (p1 != null) ModeConfidenceStatus.CONFIDENT else ModeConfidenceStatus.UNKNOWN,
+                        if (p1 != null) "Setup Manual" else ""
+                    ),
+                    perk2 = com.example.vision.DetectedItem(
+                        p2,
+                        if (p2 != null) 100 else 0,
+                        if (p2 != null) ModeConfidenceStatus.CONFIDENT else ModeConfidenceStatus.UNKNOWN,
+                        if (p2 != null) "Setup Manual" else ""
+                    ),
+                    boosterReady = finalParams.isBoosterReady,
+                    perk1Available = finalParams.perk1Available,
+                    perk2Available = finalParams.perk2Available,
+                    boosterTierHint = booster?.tier,
+                    isManuallyPinned = true
+                )
+            } else {
+                s.loadoutDetection
+            }
             s.copy(
                 wizardBaselineHash = sig,
                 setupChangedInOverlay = false,
                 isAutoModePinned = true,
+                isAutoLoadoutPinned = if (hasLoadout) true else s.isAutoLoadoutPinned,
                 matchLockPhase = MatchLockPhase.HARD_LOCKED,
-                effectiveParams = params.copy(selectedOfficialModeId = entry.id),
-                modeClassification = setupModeClass
+                effectiveParams = finalParams,
+                modeClassification = setupModeClass,
+                loadoutDetection = setupLoadoutDet,
+                boosterTargetHysteresis = null,
+                manualPinSyncTrigger = nowNano,
+                forceRecalcTrigger = if (s.isServiceRunning) nowNano else s.forceRecalcTrigger
             )
         }
     }
 
-    fun updateConfig(preserveLiveParams: Boolean = false, transform: (LiveCaptureConfig) -> LiveCaptureConfig) {
+    fun updateConfig(
+        preserveLiveParams: Boolean = false,
+        overrideLockedFields: Boolean = false,
+        transform: (LiveCaptureConfig) -> LiveCaptureConfig
+    ) {
+        val prevCfg = _config.value
         _config.update(transform)
         val cfg = _config.value
+        val configChanged = cfg != prevCfg
         _state.update { s ->
             val nextParams = if (preserveLiveParams) {
                 s.effectiveParams
@@ -195,22 +280,106 @@ object LiveCaptureSessionBus {
                 val p = s.effectiveParams
                 val locks = s.hudLocks
                 cfg.params.copy(
-                    currentScore = if (locks.scoreLocked) p.currentScore else cfg.params.currentScore,
-                    targetScore = if (locks.targetLocked) p.targetScore else cfg.params.targetScore,
-                    opponentScore = if (locks.opponentScoreLocked) p.opponentScore else cfg.params.opponentScore,
-                    playerHp = if (locks.hpLocked) p.playerHp else cfg.params.playerHp,
-                    opponentHp = if (locks.hpLocked) p.opponentHp else cfg.params.opponentHp,
-                    turnSecondsRemaining = if (locks.timerLocked) p.turnSecondsRemaining else cfg.params.turnSecondsRemaining,
-                    movesRemaining = if (locks.movesLocked) p.movesRemaining else cfg.params.movesRemaining,
-                    movesSource = if (locks.movesLocked) p.movesSource else cfg.params.movesSource
+                    currentScore = if (!overrideLockedFields && locks.scoreLocked) p.currentScore else cfg.params.currentScore,
+                    targetScore = if (!overrideLockedFields && locks.targetLocked) p.targetScore else cfg.params.targetScore,
+                    opponentScore = if (!overrideLockedFields && locks.opponentScoreLocked) p.opponentScore else cfg.params.opponentScore,
+                    playerHp = if (!overrideLockedFields && locks.hpLocked) p.playerHp else cfg.params.playerHp,
+                    opponentHp = if (!overrideLockedFields && locks.hpLocked) p.opponentHp else cfg.params.opponentHp,
+                    turnSecondsRemaining = if (!overrideLockedFields && locks.timerLocked) p.turnSecondsRemaining else cfg.params.turnSecondsRemaining,
+                    movesRemaining = if (!overrideLockedFields && locks.movesLocked) p.movesRemaining else cfg.params.movesRemaining,
+                    movesSource = if (!overrideLockedFields && locks.movesLocked) p.movesSource else cfg.params.movesSource,
+                    isBoosterReady = if (!overrideLockedFields && locks.boosterLocked) p.isBoosterReady else cfg.params.isBoosterReady
                 )
             }
             val changed = s.wizardBaselineHash?.let { it != setupSignature(nextParams, cfg.mode) } ?: false
+            val shouldRecalc = configChanged && s.isServiceRunning && !preserveLiveParams
             s.copy(
                 roi = cfg.roi,
                 pipStrip = cfg.pipStrip,
                 effectiveParams = nextParams,
-                setupChangedInOverlay = changed
+                setupChangedInOverlay = changed,
+                forceRecalcTrigger = if (shouldRecalc) System.nanoTime() else s.forceRecalcTrigger
+            )
+        }
+    }
+
+    fun applyManualHudLocks(
+        scoreLocked: Boolean = false,
+        targetLocked: Boolean = false,
+        opponentScoreLocked: Boolean = false,
+        hpLocked: Boolean = false,
+        timerLocked: Boolean = false,
+        movesLocked: Boolean = false,
+        boosterLocked: Boolean = false
+    ) {
+        _state.update { s ->
+            val nextLocks = s.hudLocks.copy(
+                scoreLocked = s.hudLocks.scoreLocked || scoreLocked,
+                targetLocked = s.hudLocks.targetLocked || targetLocked,
+                opponentScoreLocked = s.hudLocks.opponentScoreLocked || opponentScoreLocked,
+                hpLocked = s.hudLocks.hpLocked || hpLocked,
+                timerLocked = s.hudLocks.timerLocked || timerLocked,
+                movesLocked = s.hudLocks.movesLocked || movesLocked,
+                boosterLocked = s.hudLocks.boosterLocked || boosterLocked
+            )
+            if (nextLocks == s.hudLocks) s else s.copy(hudLocks = nextLocks)
+        }
+    }
+
+    fun pinManualLoadout(boosterId: String?, perk1Id: String?, perk2Id: String?) {
+        val powerUpIds = _config.value.powerUpBoosterIds
+        val booster = com.example.model.BoosterCatalog.findById(boosterId)
+        val p1 = com.example.model.PerkCatalog.findById(perk1Id)
+        val p2 = com.example.model.PerkCatalog.findById(perk2Id)
+        _config.update { c ->
+            c.copy(
+                params = c.params.copy(
+                    activeBoosterId = booster?.id,
+                    activeBoosterIsPowerUp = booster != null && booster.hasPowerUpVersion && booster.id in powerUpIds,
+                    selectedPerkIds = if (p1 != null || p2 != null) p1?.id to p2?.id else null
+                )
+            )
+        }
+        _state.update { s ->
+            val nextP = s.effectiveParams.copy(
+                activeBoosterId = booster?.id,
+                activeBoosterIsPowerUp = booster != null && booster.hasPowerUpVersion && booster.id in powerUpIds,
+                boosterTierHint = booster?.tier,
+                selectedPerkIds = if (p1 != null || p2 != null) p1?.id to p2?.id else null
+            )
+            val nextDet = com.example.vision.LoadoutDetection(
+                booster = com.example.vision.DetectedItem(
+                    booster,
+                    if (booster != null) 100 else 0,
+                    if (booster != null) ModeConfidenceStatus.CONFIDENT else ModeConfidenceStatus.UNKNOWN,
+                    if (booster != null) "Manual" else ""
+                ),
+                perk1 = com.example.vision.DetectedItem(
+                    p1,
+                    if (p1 != null) 100 else 0,
+                    if (p1 != null) ModeConfidenceStatus.CONFIDENT else ModeConfidenceStatus.UNKNOWN,
+                    if (p1 != null) "Manual" else ""
+                ),
+                perk2 = com.example.vision.DetectedItem(
+                    p2,
+                    if (p2 != null) 100 else 0,
+                    if (p2 != null) ModeConfidenceStatus.CONFIDENT else ModeConfidenceStatus.UNKNOWN,
+                    if (p2 != null) "Manual" else ""
+                ),
+                boosterReady = nextP.isBoosterReady,
+                perk1Available = nextP.perk1Available,
+                perk2Available = nextP.perk2Available,
+                boosterTierHint = booster?.tier,
+                isManuallyPinned = true
+            )
+            val nowNano = System.nanoTime()
+            s.copy(
+                isAutoLoadoutPinned = true,
+                effectiveParams = nextP,
+                loadoutDetection = nextDet,
+                boosterTargetHysteresis = null,
+                manualPinSyncTrigger = nowNano,
+                forceRecalcTrigger = if (s.isServiceRunning) nowNano else s.forceRecalcTrigger
             )
         }
     }
@@ -275,8 +444,12 @@ object LiveCaptureSessionBus {
                 val isUncertain = info?.let {
                     it.content is CellContent.Unknown ||
                         (it.content as? CellContent.ColorPiece)?.uncertainKind == true ||
+                        (it.content as? CellContent.SpecialPiece)?.uncertainKind == true ||
                         it.confidence < 0.72f
-                } ?: (board.cellAt(r, c) is CellContent.Unknown)
+                } ?: (board.cellAt(r, c).let {
+                    it is CellContent.Unknown ||
+                        (it as? CellContent.SpecialPiece)?.uncertainKind == true
+                })
                 if (isUncertain) out += coord
             }
         }
@@ -526,11 +699,36 @@ object LiveCaptureSessionBus {
     }
 
     fun toggleBoosterReady() {
-        val next = !_state.value.effectiveParams.isBoosterReady
-        _config.update { c -> c.copy(params = c.params.copy(isBoosterReady = next)) }
+        val prev = _state.value.effectiveParams
+        val next = !prev.isBoosterReady
+        val target = prev.boosterChargeTarget ?: com.example.model.BoosterCatalog.effectiveChargeCost(
+            com.example.model.BoosterCatalog.findById(prev.activeBoosterId),
+            prev
+        )
+        val nextCharge = if (next) target else 0
+        _config.update { c ->
+            c.copy(
+                params = c.params.copy(
+                    isBoosterReady = next,
+                    boosterChargeCurrent = nextCharge,
+                    boosterChargeTarget = target,
+                    isBoosterChargeEstimated = false
+                )
+            )
+        }
         _state.update { s ->
             s.copy(
-                effectiveParams = s.effectiveParams.copy(isBoosterReady = next),
+                effectiveParams = s.effectiveParams.copy(
+                    isBoosterReady = next,
+                    boosterChargeCurrent = nextCharge,
+                    boosterChargeTarget = target,
+                    isBoosterChargeEstimated = false
+                ),
+                loadoutDetection = s.loadoutDetection?.copy(
+                    boosterReady = next,
+                    boosterChargeCurrent = nextCharge,
+                    boosterChargeTarget = target
+                ),
                 hudLocks = s.hudLocks.copy(boosterLocked = true),
                 forceRecalcTrigger = System.nanoTime()
             )
@@ -599,6 +797,7 @@ object LiveCaptureSessionBus {
                 primaryRecommendation = null,
                 selectedRecommendationRank = 1,
                 boosterTargetHysteresis = null,
+                manualPinSyncTrigger = System.nanoTime(),
                 forceRecalcTrigger = System.nanoTime(),
                 statusLine = "Mode manual: ${strategy.officialMode.displayName}"
             )
@@ -657,6 +856,7 @@ object LiveCaptureSessionBus {
                 effectiveParams = nextP,
                 loadoutDetection = nextDet,
                 boosterTargetHysteresis = null,
+                manualPinSyncTrigger = System.nanoTime(),
                 forceRecalcTrigger = System.nanoTime(),
                 statusLine = "Booster: ${next.name}"
             )
@@ -711,6 +911,7 @@ object LiveCaptureSessionBus {
                 loadoutDetection = nextDet,
                 perk1ManualState = if (slotIndex == 0) (nowNano to true) else s.perk1ManualState,
                 perk2ManualState = if (slotIndex == 1) (nowNano to true) else s.perk2ManualState,
+                manualPinSyncTrigger = nowNano,
                 forceRecalcTrigger = nowNano,
                 statusLine = "Perk ${slotIndex + 1}: ${nextPerk.name}"
             )
@@ -749,6 +950,8 @@ object LiveCaptureSessionBus {
                 isAutoModePinned = false,
                 isAutoLoadoutPinned = false,
                 matchLockPhase = MatchLockPhase.UNLOCKED,
+                wizardBaselineHash = null,
+                setupChangedInOverlay = false,
                 matchLockToastText = "🔓 Kunci match dibuka — memindai ulang...",
                 matchLockToastUntilMs = nowMs + 3_000L,
                 modeClassification = s.modeClassification?.copy(isManuallyPinned = false, lockedByLobby = false),
@@ -757,6 +960,7 @@ object LiveCaptureSessionBus {
                     perk1Available = true,
                     perk2Available = true
                 ),
+                manualPinSyncTrigger = nowNano,
                 unlockMatchTrigger = nowNano,
                 forceOcrTrigger = nowNano,
                 forceRecalcTrigger = nowNano,
@@ -890,12 +1094,14 @@ object LiveCaptureSessionBus {
                 matchLockPhase = MatchLockPhase.UNLOCKED,
                 wizardBaselineHash = null,
                 setupChangedInOverlay = false,
+                manualPinSyncTrigger = 0L,
                 hudLocks = HudLocks(),
                 modeClassification = null,
                 loadoutDetection = null,
                 pipCount = null,
                 pipTotal = null,
                 markerExcludeRects = emptyList(),
+                physicsAuditStats = LivePhysicsAuditStats(),
                 status = if (reason != null) CaptureStatus.ERROR else CaptureStatus.IDLE,
                 statusLine = reason ?: "Dihentikan",
                 lastErrorReason = reason
@@ -966,27 +1172,33 @@ object LiveCaptureSessionBus {
                 primaryRecommendation = null,
                 selectedRecommendationRank = 1,
                 statusLine = "Mode dikunci manual: ${entry.displayName}",
+                manualPinSyncTrigger = System.nanoTime(),
                 forceRecalcTrigger = System.nanoTime()
             )
         }
     }
 
     fun resetModeToAuto() {
+        val nowNano = System.nanoTime()
         _state.update { s ->
-            val nextPhase = if (s.isAutoLoadoutPinned) MatchLockPhase.PROVISIONAL else MatchLockPhase.UNLOCKED
+            val nextPhase = if (s.isAutoLoadoutPinned) MatchLockPhase.HARD_LOCKED else MatchLockPhase.UNLOCKED
             s.copy(
                 isAutoModePinned = false,
                 matchLockPhase = nextPhase,
                 modeClassification = null,
+                wizardBaselineHash = null,
+                setupChangedInOverlay = false,
                 effectiveParams = s.effectiveParams.copy(selectedOfficialModeId = null),
-                unlockMatchTrigger = System.nanoTime(),
+                manualPinSyncTrigger = nowNano,
+                unlockMatchTrigger = if (!s.isAutoLoadoutPinned) nowNano else s.unlockMatchTrigger,
                 statusLine = "Deteksi mode kembali ke Auto",
-                forceOcrTrigger = System.nanoTime()
+                forceOcrTrigger = nowNano
             )
         }
     }
 
     fun resetLoadoutToAuto() {
+        val nowNano = System.nanoTime()
         _state.update { s ->
             val nextPhase = if (s.isAutoModePinned) MatchLockPhase.HARD_LOCKED else MatchLockPhase.UNLOCKED
             s.copy(
@@ -994,9 +1206,10 @@ object LiveCaptureSessionBus {
                 matchLockPhase = nextPhase,
                 hudLocks = s.hudLocks.copy(boosterLocked = false),
                 loadoutDetection = s.loadoutDetection?.copy(isManuallyPinned = false),
-                unlockMatchTrigger = System.nanoTime(),
+                manualPinSyncTrigger = nowNano,
+                unlockMatchTrigger = if (!s.isAutoModePinned) nowNano else s.unlockMatchTrigger,
                 statusLine = "Deteksi booster/perk kembali ke Auto",
-                forceOcrTrigger = System.nanoTime()
+                forceOcrTrigger = nowNano
             )
         }
     }

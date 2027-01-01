@@ -53,6 +53,12 @@ fun QuickPresetsCard(
     presets: List<QuickPreset>,
     activeModeId: String?,
     activeBoosterId: String?,
+    activePerkIds: Pair<String?, String?>? = null,
+    activeModifiers: Set<com.example.model.ModifierId> = emptySet(),
+    activeGridDim: Int = 7,
+    activeHotColor: com.example.model.PieceColor? = null,
+    activeMutationVariant: com.example.model.MutationLabVariant = com.example.model.MutationLabVariant.SOLO,
+    activeSoloQuestSubModeId: String? = null,
     onApplyPreset: (QuickPreset) -> Unit,
     onSaveCurrentPreset: (String) -> Unit,
     onDeletePreset: (String) -> Unit
@@ -135,8 +141,16 @@ fun QuickPresetsCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     presets.forEach { preset ->
+                        val perksMatch = (preset.perk1Id == null && preset.perk2Id == null) ||
+                            (activePerkIds?.first == preset.perk1Id && activePerkIds?.second == preset.perk2Id)
                         val isMatch = activeModeId == preset.officialModeId &&
-                            (preset.boosterId == null || preset.boosterId == activeBoosterId)
+                            (preset.boosterId == null || preset.boosterId == activeBoosterId) &&
+                            perksMatch &&
+                            preset.modifiers == activeModifiers &&
+                            preset.gridDim == activeGridDim &&
+                            preset.hotColor == activeHotColor &&
+                            preset.mutationLabVariant == activeMutationVariant &&
+                            preset.soloQuestSubModeId == activeSoloQuestSubModeId
                         val modeName = OfficialModeCatalog.findById(preset.officialModeId)?.displayName
                         val boosterShort = preset.boosterId?.let { BoosterCatalog.findById(it)?.shortName }
                         val subLabel = buildString {
@@ -228,6 +242,9 @@ fun QuickPresetsCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    val duplicateExists = presets.any {
+                        it.label.equals(presetName.trim(), ignoreCase = true)
+                    }
                     OutlinedTextField(
                         value = presetName,
                         onValueChange = { presetName = it.take(28) },
@@ -238,9 +255,19 @@ fun QuickPresetsCard(
                             .fillMaxWidth()
                             .testTag("quick_preset_name_input")
                     )
+                    if (duplicateExists) {
+                        Text(
+                            text = "Nama sudah ada — menyimpan akan memperbarui preset tersebut.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
                 }
             },
             confirmButton = {
+                val duplicateExists = presets.any {
+                    it.label.equals(presetName.trim(), ignoreCase = true)
+                }
                 Button(
                     onClick = {
                         val trimmed = presetName.trim()
@@ -254,7 +281,7 @@ fun QuickPresetsCard(
                         .height(48.dp)
                         .testTag("quick_preset_confirm_save")
                 ) {
-                    Text("Simpan")
+                    Text(if (duplicateExists) "Perbarui" else "Simpan")
                 }
             },
             dismissButton = {

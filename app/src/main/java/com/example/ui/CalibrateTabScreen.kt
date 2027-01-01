@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.CenterFocusWeak
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ImageSearch
@@ -289,6 +290,8 @@ fun CalibrateTabScreen(
                             onSelectErase = { viewModel.setManualBrushErase() },
                             onToggleBlocker = { viewModel.toggleManualBrushBlocker(it) },
                             onResetBoard = { viewModel.resetManualBoard() },
+                            onUndo = { viewModel.undoManualBoard() },
+                            canUndo = state.manualBoardUndoStack.isNotEmpty(),
                             onAdjustMoves = { d ->
                                 viewModel.updateParams { p ->
                                     val nextMoves = if (p.movesRemaining == null) 5 else (p.movesRemaining + d).coerceIn(0, 45)
@@ -309,6 +312,24 @@ fun CalibrateTabScreen(
                     }
                 }
             }
+        }
+
+        OutlinedButton(
+            onClick = { viewModel.openSheet(ActiveSheet.AUDIT) },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("calibrate_open_audit_button")
+        ) {
+            Icon(
+                Icons.Outlined.Analytics,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("Audit Akurasi & Kalibrasi")
         }
 
         Spacer(Modifier.height(8.dp))

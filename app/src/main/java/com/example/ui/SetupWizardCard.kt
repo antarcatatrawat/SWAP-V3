@@ -8,20 +8,30 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -38,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.engine.PairRecommendation
 import com.example.engine.StrategyProfileResolver
@@ -88,7 +99,7 @@ fun SetupWizardCard(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header row + optional expand toggle
+            // Header row + expand toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -98,23 +109,21 @@ fun SetupWizardCard(
                     Text(
                         text = if (wizard.canStartOverlay) "Setup Manual Siap ✓" else "Setup Manual (Opsional · 3 langkah)",
                         style = MaterialTheme.typography.titleSmall,
-                        color = if (wizard.canStartOverlay) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                        color = if (wizard.canStartOverlay) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (isExpanded || wizard.canStartOverlay) strategy.strategySummaryTag else "Ketuk untuk pilih mode, modifier, atau paket secara manual",
+                        text = if (isExpanded || wizard.canStartOverlay) {
+                            "${if (wizard.canStartOverlay) "Kunci Manual Penuh • " else ""}${strategy.strategySummaryTag}"
+                        } else {
+                            "Ketuk untuk pilih mode, modifier, atau paket secara manual"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
-                }
-                if (state.calibration.lastSetupSnapshot != null && isExpanded && !wizard.canStartOverlay) {
-                    TextButton(
-                        onClick = { viewModel.applyLastSetupSnapshot() },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("wizard_apply_last_setup")
-                    ) {
-                        Text("Pakai Terakhir", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                    }
                 }
                 TextButton(
                     onClick = { viewModel.toggleWizardExpanded() },
@@ -125,7 +134,9 @@ fun SetupWizardCard(
                     Text(
                         text = if (isExpanded) "Tutup ▲" else "Buka ▼",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -156,6 +167,7 @@ fun SetupWizardCard(
                         onClick = { viewModel.jumpToWizardStep(step) },
                         modifier = Modifier
                             .weight(1f)
+                            .minimumInteractiveComponentSize()
                             .height(48.dp)
                             .testTag("wizard_step_${step.stepNumber}"),
                         shape = RoundedCornerShape(10.dp),
@@ -173,7 +185,7 @@ fun SetupWizardCard(
                             }
                         )
                     ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
                             Text(
                                 text = if (done && !active) "${step.label} ✓" else step.label,
                                 style = MaterialTheme.typography.labelSmall,
@@ -182,7 +194,8 @@ fun SetupWizardCard(
                                     done -> MaterialTheme.colorScheme.secondary
                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -239,6 +252,31 @@ private fun ConfirmedSummaryBanner(
             modifier = Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wizard_lock_badge"),
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.primaryContainer
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Lock,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Text(
+                        text = "Kunci Manual Penuh Aktif — mode, modifier & paket tidak ditimpa deteksi otomatis hingga Anda reset.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
             Text(
                 text = "Mode: ${strategy.officialMode.displayName} (${selectedEntry.code})",
                 style = MaterialTheme.typography.labelMedium,
@@ -280,16 +318,53 @@ private fun ConfirmedSummaryBanner(
             ) {
                 OutlinedButton(
                     onClick = { viewModel.jumpToWizardStep(SetupStep.MODE) },
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                     modifier = Modifier.weight(1f).height(48.dp)
-                ) { Text("Ganti Mode", style = MaterialTheme.typography.labelSmall) }
+                ) {
+                    Text(
+                        "Ganti Mode",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 OutlinedButton(
                     onClick = { viewModel.jumpToWizardStep(SetupStep.MODIFIER) },
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                     modifier = Modifier.weight(1f).height(48.dp)
-                ) { Text("Ubah Mod", style = MaterialTheme.typography.labelSmall) }
+                ) {
+                    Text(
+                        "Ubah Mod",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 OutlinedButton(
                     onClick = { viewModel.jumpToWizardStep(SetupStep.PAIR) },
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                     modifier = Modifier.weight(1f).height(48.dp)
-                ) { Text("Ganti Paket", style = MaterialTheme.typography.labelSmall) }
+                ) {
+                    Text(
+                        "Ganti Paket",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            TextButton(
+                onClick = { viewModel.resetManualSetupToAuto() },
+                modifier = Modifier
+                    .align(Alignment.End)
+                    .minimumInteractiveComponentSize()
+                    .testTag("wizard_reset_to_auto_button")
+            ) {
+                Text(
+                    "Kembali ke Deteksi Otomatis",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
             }
         }
     }
@@ -305,8 +380,74 @@ private fun WizardStepModeContent(
     val filteredModes = remember(wizard.selectedTab, wizard.modeSearchQuery) {
         OfficialModeCatalog.filterForTab(wizard.selectedTab, wizard.modeSearchQuery)
     }
+    val lastSnapshot = state.calibration.lastSetupSnapshot
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (lastSnapshot != null) {
+            val savedModeName = remember(lastSnapshot.officialModeId) {
+                OfficialModeCatalog.findById(lastSnapshot.officialModeId)?.displayName ?: lastSnapshot.officialModeId
+            }
+            val savedBoosterName = remember(lastSnapshot.boosterId) {
+                lastSnapshot.boosterId?.let { com.example.model.BoosterCatalog.findById(it)?.name }
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.History,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.secondary
+                        )
+                        Column {
+                            Text(
+                                text = "Terakhir: $savedModeName",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    append("${lastSnapshot.modifiers.size} mod")
+                                    if (savedBoosterName != null) append(" • $savedBoosterName")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.applyLastSetupSnapshot() },
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(48.dp)
+                            .testTag("wizard_apply_last_setup")
+                    ) {
+                        Text("Pakai Terakhir", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
+                }
+            }
+        }
         Text(
             "Pilih mode yang sama dengan event di game. Jika ragu, biarkan deteksi otomatis berjalan atau mulai dari mode Solo/Score Rally; Anda bisa mengubahnya kapan saja.",
             style = MaterialTheme.typography.bodySmall,
@@ -316,6 +457,27 @@ private fun WizardStepModeContent(
             value = wizard.modeSearchQuery,
             onValueChange = { viewModel.setModeSearchQuery(it) },
             placeholder = { Text("Cari mode harian, solo, atau format khusus...") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Outlined.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            trailingIcon = {
+                if (wizard.modeSearchQuery.isNotEmpty()) {
+                    IconButton(
+                        onClick = { viewModel.setModeSearchQuery("") },
+                        modifier = Modifier.testTag("wizard_mode_search_clear")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Hapus pencarian mode",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            },
             singleLine = true,
             modifier = Modifier
                 .fillMaxWidth()
@@ -532,25 +694,39 @@ private fun WizardStepModifierContent(
         it != selectedEntry.overlappingModifierId && OfficialModifierCatalog.findById(it) != null
     }
     var showMutations by remember { mutableStateOf(state.params.activeMutations.isNotEmpty()) }
+    var modSearchQuery by remember { mutableStateOf("") }
 
-        val requiredContext = remember(selectedEntry, state.params.activeModifiers) {
-            buildSet {
-                addAll(selectedEntry.contextualInputs)
-                state.params.activeModifiers.forEach { id ->
-                    OfficialModifierCatalog.findById(id)?.let { addAll(it.contextualInputs) }
-                }
+    val filteredModifiers = remember(modSearchQuery) {
+        val q = modSearchQuery.trim()
+        if (q.isEmpty()) {
+            OfficialModifierCatalog.allModifiers
+        } else {
+            OfficialModifierCatalog.allModifiers.filter { mod ->
+                mod.displayName.contains(q, ignoreCase = true) ||
+                    mod.code.contains(q, ignoreCase = true) ||
+                    mod.shortRuleText.contains(q, ignoreCase = true)
             }
         }
+    }
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                "Pilih hanya modifier yang aktif di pertandingan. Jika tidak memakai modifier, tekan Tanpa Modifier.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+    val requiredContext = remember(selectedEntry, state.params.activeModifiers) {
+        buildSet {
+            addAll(selectedEntry.contextualInputs)
+            state.params.activeModifiers.forEach { id ->
+                OfficialModifierCatalog.findById(id)?.let { addAll(it.contextualInputs) }
+            }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "Pilih hanya modifier yang aktif di pertandingan. Jika tidak memakai modifier, tekan Tanpa Modifier.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -565,7 +741,7 @@ private fun WizardStepModifierContent(
                     .height(48.dp)
                     .testTag("wizard_confirm_no_modifier_button")
             ) {
-                Text("Tanpa Modifier", style = MaterialTheme.typography.labelSmall)
+                Text("Tanpa Modifier", style = MaterialTheme.typography.labelSmall, maxLines = 1)
             }
         }
 
@@ -584,58 +760,141 @@ private fun WizardStepModifierContent(
             }
         }
 
-        // Scrollable 31 official modifiers list
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 220.dp)
-                .verticalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            OfficialModifierCatalog.allModifiers.forEach { mod ->
-                val isOverlapping = mod.id == selectedEntry.overlappingModifierId
-                val active = isOverlapping || mod.id in state.params.activeModifiers
-                Surface(
-                    onClick = { viewModel.toggleWizardModifier(mod.id) },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .height(48.dp)
-                        .testTag("wizard_mod_${mod.id.name.lowercase()}"),
-                    shape = RoundedCornerShape(10.dp),
-                    color = when {
-                        isOverlapping -> MaterialTheme.colorScheme.secondaryContainer
-                        active -> MaterialTheme.colorScheme.primaryContainer
-                        else -> MaterialTheme.colorScheme.background
-                    },
-                    border = BorderStroke(
-                        1.dp,
-                        when {
-                            isOverlapping -> MaterialTheme.colorScheme.secondary
-                            active -> MaterialTheme.colorScheme.primary
-                            else -> MaterialTheme.colorScheme.outline
-                        }
-                    )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        if (state.params.activeModifiers.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                state.params.activeModifiers.forEach { modId ->
+                    val modEntry = OfficialModifierCatalog.findById(modId)
+                    Surface(
+                        onClick = { viewModel.toggleWizardModifier(modId) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
                     ) {
-                        Text(
-                            text = "${mod.code} ${mod.displayName}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "${modEntry?.displayName ?: modId.displayName} ✕",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
         }
 
+        OutlinedTextField(
+            value = modSearchQuery,
+            onValueChange = { modSearchQuery = it },
+            placeholder = { Text("Cari modifier (misal 5 Colors, Boosted, Sprint)...") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Outlined.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            trailingIcon = {
+                if (modSearchQuery.isNotEmpty()) {
+                    IconButton(
+                        onClick = { modSearchQuery = "" },
+                        modifier = Modifier.testTag("wizard_mod_search_clear")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Hapus pencarian modifier",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("wizard_mod_search")
+        )
+
+        // Scrollable 31 official modifiers list
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 260.dp)
+                .verticalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (filteredModifiers.isEmpty()) {
+                Text(
+                    text = "Modifier \"$modSearchQuery\" tidak ditemukan.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(8.dp)
+                )
+            } else {
+                filteredModifiers.forEach { mod ->
+                    val isOverlapping = mod.id == selectedEntry.overlappingModifierId
+                    val active = isOverlapping || mod.id in state.params.activeModifiers
+                    Surface(
+                        onClick = { viewModel.toggleWizardModifier(mod.id) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(48.dp)
+                            .testTag("wizard_mod_${mod.id.name.lowercase()}"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = when {
+                            isOverlapping -> MaterialTheme.colorScheme.secondaryContainer
+                            active -> MaterialTheme.colorScheme.primaryContainer
+                            else -> MaterialTheme.colorScheme.background
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                isOverlapping -> MaterialTheme.colorScheme.secondary
+                                active -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.outline
+                            }
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "${if (active) "✓ " else ""}${mod.code} ${mod.displayName}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val activePalette = remember(selectedEntry, state.params.activeModifiers) {
+            val palSize = when {
+                ModifierId.SEVEN_COLORS in state.params.activeModifiers -> 7
+                ModifierId.FIVE_COLORS in state.params.activeModifiers ||
+                    selectedEntry.overlappingModifierId == ModifierId.FIVE_COLORS -> 5
+                else -> 6
+            }
+            PieceColor.defaultForSize(palSize)
+        }
         // Dynamic contextual inputs matching chosen Mode / Modifiers
         if (ContextualInputKind.HOT_COLOR in requiredContext) {
             ColorChoiceStrip(
                 title = "Pilih Warna Hot Color:",
+                palette = activePalette,
                 selectedColors = state.params.hotColor?.let { setOf(it) } ?: emptySet(),
                 onToggle = { color ->
                     viewModel.updateParams { p -> p.copy(hotColor = if (p.hotColor == color) null else color) }
@@ -646,6 +905,7 @@ private fun WizardStepModifierContent(
         if (ContextualInputKind.ENERGIZED_COLORS in requiredContext) {
             ColorChoiceStrip(
                 title = "Pilih hingga 2 Warna Energized (${state.params.energizedColors.size}/2):",
+                palette = activePalette,
                 selectedColors = state.params.energizedColors,
                 onToggle = { color ->
                     viewModel.updateParams { p ->
@@ -664,7 +924,9 @@ private fun WizardStepModifierContent(
         }
         if (ContextualInputKind.EXTRA_MOVES_X in requiredContext) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -678,7 +940,11 @@ private fun WizardStepModifierContent(
                         color = if (active) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surfaceVariant
                     ) {
                         Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                            Text("Match $x+", style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                text = "Match $x+",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface
+                            )
                         }
                     }
                 }
@@ -709,10 +975,141 @@ private fun WizardStepModifierContent(
                         color = if (active) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surfaceVariant
                     ) {
                         Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                            Text("K${col + 1}", style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                text = "K${col + 1}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface
+                            )
                         }
                     }
                 }
+            }
+        }
+        if (ContextualInputKind.ROUNDS in requiredContext) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("Ronde (${state.params.currentRound}/${state.params.totalRounds}):", style = MaterialTheme.typography.labelSmall)
+                OutlinedButton(
+                    onClick = {
+                        viewModel.updateParams { p ->
+                            val nextTotal = (p.totalRounds - 1).coerceIn(1, 20)
+                            p.copy(totalRounds = nextTotal, currentRound = p.currentRound.coerceIn(1, nextTotal))
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_rounds_dec")
+                ) { Text("-Total", style = MaterialTheme.typography.labelSmall) }
+                OutlinedButton(
+                    onClick = {
+                        viewModel.updateParams { p ->
+                            val nextTotal = (p.totalRounds + 1).coerceIn(1, 20)
+                            p.copy(totalRounds = nextTotal, currentRound = p.currentRound.coerceIn(1, nextTotal))
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_rounds_inc")
+                ) { Text("+Total", style = MaterialTheme.typography.labelSmall) }
+                OutlinedButton(
+                    onClick = {
+                        viewModel.updateParams { p ->
+                            p.copy(currentRound = (p.currentRound - 1).coerceIn(1, p.totalRounds))
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_round_curr_dec")
+                ) { Text("-Ronde", style = MaterialTheme.typography.labelSmall) }
+                OutlinedButton(
+                    onClick = {
+                        viewModel.updateParams { p ->
+                            p.copy(currentRound = (p.currentRound + 1).coerceIn(1, p.totalRounds))
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_round_curr_inc")
+                ) { Text("+Ronde", style = MaterialTheme.typography.labelSmall) }
+            }
+        }
+        if (ContextualInputKind.KNOCKOUT_HP in requiredContext) {
+            val selfHp = state.params.playerHp ?: 250
+            val oppHp = state.params.opponentHp ?: 250
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("HP Anda $selfHp:", style = MaterialTheme.typography.labelSmall)
+                OutlinedButton(
+                    onClick = { viewModel.updateParams { it.copy(playerHp = ((it.playerHp ?: 250) - 25).coerceIn(1, 9999)) } },
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_hp_self_dec")
+                ) { Text("-25", style = MaterialTheme.typography.labelSmall) }
+                OutlinedButton(
+                    onClick = { viewModel.updateParams { it.copy(playerHp = ((it.playerHp ?: 250) + 25).coerceIn(1, 9999)) } },
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_hp_self_inc")
+                ) { Text("+25", style = MaterialTheme.typography.labelSmall) }
+                Text("Lawan $oppHp:", style = MaterialTheme.typography.labelSmall)
+                OutlinedButton(
+                    onClick = { viewModel.updateParams { it.copy(opponentHp = ((it.opponentHp ?: 250) - 25).coerceIn(1, 9999)) } },
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_hp_opp_dec")
+                ) { Text("-25", style = MaterialTheme.typography.labelSmall) }
+                OutlinedButton(
+                    onClick = { viewModel.updateParams { it.copy(opponentHp = ((it.opponentHp ?: 250) + 25).coerceIn(1, 9999)) } },
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_hp_opp_inc")
+                ) { Text("+25", style = MaterialTheme.typography.labelSmall) }
+            }
+        }
+        if (ContextualInputKind.COSMIC_OXYGEN in requiredContext ||
+            (selectedEntry.id == "solo_quest" && state.params.soloQuestSubModeId == "cosmic_rush")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("Oksigen Awal (O₂):", style = MaterialTheme.typography.labelSmall)
+                listOf(20, 30, 40, 60).forEach { sec ->
+                    val active = (state.params.oxygenSeconds ?: 40) == sec
+                    Surface(
+                        onClick = { viewModel.updateParams { it.copy(oxygenSeconds = sec) } },
+                        modifier = Modifier.minimumInteractiveComponentSize().height(48.dp).testTag("wizard_o2_$sec"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "${sec}d",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (ContextualInputKind.COLUMN_MULTIPLIERS in requiredContext || ContextualInputKind.VEGAS_SPOTS in requiredContext) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Text(
+                    text = "Info Kontekstual: Nilai pengali kolom / posisi Vegas akan dibaca dari papan & HUD saat overlay berjalan.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(8.dp)
+                )
             }
         }
 
@@ -751,15 +1148,41 @@ private fun WizardStepModifierContent(
             }
         }
 
-        Button(
-            onClick = { viewModel.confirmModifierStep() },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .testTag("wizard_confirm_modifier_button"),
-            shape = RoundedCornerShape(12.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Lihat Top 3 Saran Booster & Perk →")
+            OutlinedButton(
+                onClick = { viewModel.jumpToWizardStep(SetupStep.MODE) },
+                contentPadding = PaddingValues(horizontal = 10.dp),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .height(48.dp)
+                    .testTag("wizard_back_to_mode_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("Mode", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
+            Button(
+                onClick = { viewModel.confirmModifierStep() },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("wizard_confirm_modifier_button"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    "Top 3 Booster & Perk →",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -769,7 +1192,8 @@ private fun ColorChoiceStrip(
     title: String,
     selectedColors: Set<PieceColor>,
     onToggle: (PieceColor) -> Unit,
-    testTagPrefix: String
+    testTagPrefix: String,
+    palette: List<PieceColor> = PieceColor.PALETTE_6
 ) {
     Row(
         modifier = Modifier
@@ -779,7 +1203,7 @@ private fun ColorChoiceStrip(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-        PieceColor.PALETTE_6.forEach { color ->
+        palette.forEach { color ->
             val selected = color in selectedColors
             Surface(
                 onClick = { onToggle(color) },
@@ -868,6 +1292,30 @@ private fun WizardStepPairContent(
             }
         }
 
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Lock,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Memilih 1 paket mengunci penuh mode, modifier & loadout saat overlay hingga direset ke Otomatis.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
         val shieldText = if (state.calibration.inventory.shieldActive) "Shield Aktif" else "Tanpa Shield"
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -887,16 +1335,80 @@ private fun WizardStepPairContent(
             }
         }
 
-        top3.forEachIndexed { idx, rec ->
-            WizardPairOptionCard(
-                rank = idx + 1,
-                rec = rec,
-                effectiveCost = com.example.model.BoosterCatalog.effectiveChargeCost(rec.booster, state.params),
-                isSelected = selectedPair?.booster?.id == rec.booster.id &&
-                    selectedPair.perk1.id == rec.perk1.id &&
-                    selectedPair.perk2.id == rec.perk2.id,
-                onSelect = { viewModel.selectWizardPair(rec) }
+        if (top3.isEmpty()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Belum ada paket yang cocok dengan filter \"Milikku\".",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Tandai booster & perk yang Anda miliki di Inventaris, atau beralih ke saran Ideal.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { viewModel.setPairFilterOwned(false) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("wizard_pair_empty_ideal_button")
+                        ) {
+                            Text("Pakai Saran Ideal", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.openSheet(ActiveSheet.PAIR) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("wizard_pair_empty_inventory_button")
+                        ) {
+                            Text("Atur Inventaris", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        } else {
+            top3.forEachIndexed { idx, rec ->
+                WizardPairOptionCard(
+                    rank = idx + 1,
+                    rec = rec,
+                    effectiveCost = com.example.model.BoosterCatalog.effectiveChargeCost(rec.booster, state.params),
+                    isSelected = selectedPair?.booster?.id == rec.booster.id &&
+                        selectedPair.perk1.id == rec.perk1.id &&
+                        selectedPair.perk2.id == rec.perk2.id,
+                    onSelect = { viewModel.selectWizardPair(rec) }
+                )
+            }
+        }
+
+        OutlinedButton(
+            onClick = { viewModel.jumpToWizardStep(SetupStep.MODIFIER) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("wizard_back_to_modifier_button")
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
             )
+            Spacer(Modifier.width(6.dp))
+            Text("Ubah Modifier", style = MaterialTheme.typography.labelSmall)
         }
     }
 }

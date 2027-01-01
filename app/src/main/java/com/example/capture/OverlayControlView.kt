@@ -75,6 +75,7 @@ class OverlayControlView(
     private val koreksiTabContent: LinearLayout
 
     // Tab 0: Strategi views
+    private val boosterActionBanner: TextView
     private val bestSummaryText: TextView
     private val activeSetupText: TextView
     private val telemetryLineText: TextView
@@ -229,11 +230,11 @@ class OverlayControlView(
             maxWidth = dp(92)
             ellipsize = TextUtils.TruncateAt.END
         }
-        boosterBadgeBtn = makeBarButton("Strat", COLOR_AMBER, "Sinyal Booster/Perk dan buka panel strategi") {
+        boosterBadgeBtn = makeBarButton("Strat", COLOR_AMBER, "Status Booster (TEKAN / TAHAN / x per y) dan buka panel strategi") {
             openOrToggleTab(0)
         }.apply {
             maxLines = 1
-            maxWidth = dp(82)
+            maxWidth = dp(96)
             ellipsize = TextUtils.TruncateAt.END
         }
         stopBtn = makeBarButton("Stop", COLOR_ORANGE, "Hentikan overlay") {
@@ -365,6 +366,19 @@ class OverlayControlView(
 
         // ─── TAB 0: STRATEGI ───
         strategiTabContent = LinearLayout(context).apply { orientation = VERTICAL }
+        boosterActionBanner = TextView(context).apply {
+            setTextColor(COLOR_AMBER)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            text = "⏳ BOOSTER: Menunggu papan..."
+            background = createPillBg(COLOR_DARK_CARD_BG, COLOR_AMBER, 12f)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        strategiTabContent.addView(boosterActionBanner)
+
         bestSummaryText = TextView(context).apply {
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 12f
@@ -962,7 +976,7 @@ class OverlayControlView(
                 btn.setPadding(scaledPadH, scaledPadV, scaledPadH, scaledPadV)
             }
             modeBtn.maxWidth = dp((92 * targetScale).toInt().coerceIn(78, 120))
-            boosterBadgeBtn.maxWidth = dp((82 * targetScale).toInt().coerceIn(68, 112))
+            boosterBadgeBtn.maxWidth = dp((96 * targetScale).toInt().coerceIn(82, 130))
             miniCapsuleText.textSize = (11.5f * targetScale).coerceIn(10f, 14.5f)
         }
 
@@ -997,15 +1011,21 @@ class OverlayControlView(
         val timing = recEval?.timingAdvice
         val perkAdvice = recEval?.perkAdvice ?: deadEval?.perkAdvice
 
-        // Booster/Perk signal badge on button #4
-        var badgeLabel = "Tahan"
+        // Booster/Perk signal badge on button #4 (prominent TEKAN vs TAHAN vs x/y)
+        val estPrefix = if (p.isBoosterChargeEstimated && !p.isBoosterReady) "~" else ""
+        val fallbackChargeText = if (p.boosterChargeCurrent != null && p.boosterChargeTarget != null) {
+            "$estPrefix${p.boosterChargeCurrent}/${p.boosterChargeTarget}"
+        } else {
+            null
+        }
+        var badgeLabel = "⏳ TAHAN"
         if (state.isNonGameHidden) {
             badgeLabel = "Lobi"
             boosterBadgeBtn.text = badgeLabel
             boosterBadgeBtn.setTextColor(COLOR_SLATE_MUTED)
             setPillBg(boosterBadgeBtn, COLOR_DARK_CARD_BG, COLOR_DARK_CARD_STROKE, 10f)
         } else if (state.status == CaptureStatus.OPPONENT_TURN) {
-            badgeLabel = "Lawan"
+            badgeLabel = "⏳ Lawan"
             boosterBadgeBtn.text = badgeLabel
             boosterBadgeBtn.setTextColor(COLOR_ORANGE)
             setPillBg(boosterBadgeBtn, COLOR_ORANGE_DARK_BG, COLOR_ORANGE, 10f)
@@ -1015,44 +1035,80 @@ class OverlayControlView(
             boosterBadgeBtn.setTextColor(COLOR_DARK_INK)
             setPillBg(boosterBadgeBtn, COLOR_PURPLE, COLOR_PURPLE, 10f)
         } else if (timing != null) {
-            badgeLabel = timing.pillLabel
-            boosterBadgeBtn.text = badgeLabel
             when (timing.actionKind) {
                 BoosterActionKind.ACTIVATE_NOW -> {
+                    badgeLabel = "⚡ TEKAN"
                     boosterBadgeBtn.setTextColor(COLOR_DARK_INK)
                     setPillBg(boosterBadgeBtn, COLOR_EMERALD, COLOR_EMERALD, 10f)
                 }
                 BoosterActionKind.HOLD_AFTER_MOVE -> {
+                    badgeLabel = "✋ TAHAN #1"
                     boosterBadgeBtn.setTextColor(COLOR_PURPLE)
                     setPillBg(boosterBadgeBtn, COLOR_PURPLE_DARK_BG, COLOR_PURPLE, 10f)
                 }
-                BoosterActionKind.HOLD_TIMER_OR_CAP,
+                BoosterActionKind.HOLD_TIMER_OR_CAP -> {
+                    badgeLabel = "⏱ TAHAN"
+                    boosterBadgeBtn.setTextColor(COLOR_ORANGE)
+                    setPillBg(boosterBadgeBtn, COLOR_ORANGE_DARK_BG, COLOR_ORANGE, 10f)
+                }
                 BoosterActionKind.LOCKED_OUT -> {
+                    badgeLabel = "⛔ BATAS"
                     boosterBadgeBtn.setTextColor(COLOR_ORANGE)
                     setPillBg(boosterBadgeBtn, COLOR_ORANGE_DARK_BG, COLOR_ORANGE, 10f)
                 }
                 BoosterActionKind.HOLD_CHARGING -> {
+                    val prog = timing.chargeProgressText ?: fallbackChargeText
+                    badgeLabel = if (prog != null) "⏳ $prog" else "⏳ TAHAN"
                     boosterBadgeBtn.setTextColor(COLOR_AMBER)
                     setPillBg(boosterBadgeBtn, COLOR_DARK_CARD_BG, COLOR_AMBER, 10f)
                 }
             }
+            boosterBadgeBtn.text = badgeLabel
         } else {
             badgeLabel = when {
-                p.isBoosterReady -> "Siap!"
-                p.boosterChargeCurrent != null && p.boosterChargeTarget != null -> "Tahan ${p.boosterChargeCurrent}/${p.boosterChargeTarget}"
-                else -> "Tahan"
+                p.isBoosterReady -> "⚡ SIAP"
+                fallbackChargeText != null -> "⏳ $fallbackChargeText"
+                else -> "⏳ TAHAN"
             }
             boosterBadgeBtn.text = badgeLabel
-            boosterBadgeBtn.setTextColor(if (p.isBoosterReady) COLOR_EMERALD else COLOR_AMBER)
-            setPillBg(boosterBadgeBtn, COLOR_DARK_CARD_BG, if (p.isBoosterReady) COLOR_EMERALD else COLOR_DARK_CARD_STROKE, 10f)
+            boosterBadgeBtn.setTextColor(if (p.isBoosterReady) COLOR_DARK_INK else COLOR_AMBER)
+            setPillBg(
+                boosterBadgeBtn,
+                if (p.isBoosterReady) COLOR_EMERALD else COLOR_DARK_CARD_BG,
+                if (p.isBoosterReady) COLOR_EMERALD else COLOR_DARK_CARD_STROKE,
+                10f
+            )
         }
 
-        // Update Mini Capsule label (includes active rank #1/#2/#3 when moves exist)
+        // Highlight floating bar & mini capsule border unmistakably by action kind
+        val isOpponentTurn = state.status == CaptureStatus.OPPONENT_TURN
+        val isBoosterReadyNow = !isOpponentTurn && !state.isNonGameHidden && timing?.actionKind == BoosterActionKind.ACTIVATE_NOW
+        val isHoldAfterMoveNow = !isOpponentTurn && !state.isNonGameHidden && timing?.actionKind == BoosterActionKind.HOLD_AFTER_MOVE
+        val barStroke = when {
+            isOpponentTurn -> COLOR_ORANGE
+            isBoosterReadyNow -> COLOR_EMERALD
+            isHoldAfterMoveNow -> COLOR_PURPLE
+            else -> COLOR_BAR_STROKE
+        }
+        val capsuleStroke = when {
+            isOpponentTurn -> COLOR_ORANGE
+            isBoosterReadyNow -> COLOR_EMERALD
+            isHoldAfterMoveNow -> COLOR_PURPLE
+            else -> COLOR_CYAN
+        }
+        setPillBg(barContainer, COLOR_BAR_BG, barStroke, 20f)
+        setPillBg(miniCapsuleContainer, COLOR_DARK_INK_ALT, capsuleStroke, 22f)
+
+        // Update Mini Capsule label (includes active rank #1/#2/#3 and TEKAN/TAHAN status)
         val capsuleRankTag = recEval?.moves?.takeIf { it.isNotEmpty() }?.let { moves ->
             val r = state.selectedRecommendationRank.coerceIn(1, moves.size)
             " #$r"
         }.orEmpty()
-        miniCapsuleText.text = "⋮⋮ ${if (lockIcon.isNotEmpty()) "$lockIcon " else ""}${strategy.officialMode.displayName}$capsuleRankTag • $badgeLabel"
+        miniCapsuleText.text = if (isOpponentTurn) {
+            "⋮⋮ ⏳ GILIRAN LAWAN • Menunggu..."
+        } else {
+            "⋮⋮ ${if (lockIcon.isNotEmpty()) "$lockIcon " else ""}${strategy.officialMode.displayName}$capsuleRankTag • $badgeLabel"
+        }
 
         // 3-second confirmation toast banner
         lockToastBanner.visibility = if (toastVisible) View.VISIBLE else View.GONE
@@ -1081,6 +1137,64 @@ class OverlayControlView(
         barContainer.alpha = if (state.isNonGameHidden) 0.55f else 1.0f
 
         // ─── POPULATE TAB 0: STRATEGI ───
+        val chargeDisplay = when {
+            p.isBoosterReady -> "Siap (${p.boosterChargeTarget ?: BoosterCatalog.effectiveChargeCost(BoosterCatalog.findById(p.activeBoosterId), p)})"
+            fallbackChargeText != null -> if (p.isBoosterChargeEstimated) "$fallbackChargeText (Visual)" else "$fallbackChargeText (OCR)"
+            else -> "Mengisi"
+        }
+        if (state.isNonGameHidden) {
+            boosterActionBanner.visibility = View.GONE
+        } else if (state.status == CaptureStatus.OPPONENT_TURN) {
+            boosterActionBanner.visibility = View.VISIBLE
+            boosterActionBanner.text = "⏳ GILIRAN LAWAN • Booster: $chargeDisplay"
+            boosterActionBanner.setTextColor(COLOR_ORANGE)
+            setPillBg(boosterActionBanner, COLOR_ORANGE_DARK_BG, COLOR_ORANGE, 12f)
+        } else if (timing != null) {
+            boosterActionBanner.visibility = View.VISIBLE
+            val prog = timing.chargeProgressText ?: chargeDisplay
+            val headline = when (timing.actionKind) {
+                BoosterActionKind.ACTIVATE_NOW -> "⚡ TEKAN BOOSTER SEKARANG ($prog)"
+                BoosterActionKind.HOLD_AFTER_MOVE -> "✋ TAHAN BOOSTER DULU ($prog)"
+                BoosterActionKind.HOLD_TIMER_OR_CAP -> "⏱ TAHAN BOOSTER ($prog)"
+                BoosterActionKind.LOCKED_OUT -> "⛔ BOOSTER TERKUNCI ($prog)"
+                BoosterActionKind.HOLD_CHARGING -> "⏳ ISI ENERGI ($prog)"
+            }
+            boosterActionBanner.text = "$headline\n${timing.detail}"
+            when (timing.actionKind) {
+                BoosterActionKind.ACTIVATE_NOW -> {
+                    boosterActionBanner.setTextColor(COLOR_EMERALD)
+                    setPillBg(boosterActionBanner, COLOR_EMERALD_DARK_BG, COLOR_EMERALD, 12f)
+                }
+                BoosterActionKind.HOLD_AFTER_MOVE -> {
+                    boosterActionBanner.setTextColor(COLOR_PURPLE)
+                    setPillBg(boosterActionBanner, COLOR_PURPLE_DARK_BG, COLOR_PURPLE, 12f)
+                }
+                BoosterActionKind.HOLD_TIMER_OR_CAP,
+                BoosterActionKind.LOCKED_OUT -> {
+                    boosterActionBanner.setTextColor(COLOR_ORANGE)
+                    setPillBg(boosterActionBanner, COLOR_ORANGE_DARK_BG, COLOR_ORANGE, 12f)
+                }
+                BoosterActionKind.HOLD_CHARGING -> {
+                    boosterActionBanner.setTextColor(COLOR_AMBER)
+                    setPillBg(boosterActionBanner, COLOR_DARK_CARD_BG, COLOR_AMBER, 12f)
+                }
+            }
+        } else {
+            boosterActionBanner.visibility = View.VISIBLE
+            boosterActionBanner.text = if (p.isBoosterReady) {
+                "⚡ BOOSTER SIAP ($chargeDisplay) — menunggu analisis papan"
+            } else {
+                "⏳ PROGRESS BOOSTER: $chargeDisplay"
+            }
+            boosterActionBanner.setTextColor(if (p.isBoosterReady) COLOR_EMERALD else COLOR_AMBER)
+            setPillBg(
+                boosterActionBanner,
+                if (p.isBoosterReady) COLOR_EMERALD_DARK_BG else COLOR_DARK_CARD_BG,
+                if (p.isBoosterReady) COLOR_EMERALD else COLOR_AMBER,
+                12f
+            )
+        }
+
         val rankedMoves = recEval?.moves.orEmpty()
         val best = state.primaryRecommendation
         bestSummaryText.text = when {
@@ -1194,7 +1308,11 @@ class OverlayControlView(
         val boosterName = boosterEntry?.name ?: p.boosterTierHint?.let { "Auto (${it.displayName})" } ?: "-"
         val chargeTag = when {
             p.isBoosterReady -> "Siap"
-            p.boosterChargeCurrent != null && p.boosterChargeTarget != null -> "${p.boosterChargeCurrent}/${p.boosterChargeTarget}"
+            p.boosterChargeCurrent != null && p.boosterChargeTarget != null -> {
+                val pref = if (p.isBoosterChargeEstimated) "~" else ""
+                val src = if (p.isBoosterChargeEstimated) " EST" else ""
+                "$pref${p.boosterChargeCurrent}/${p.boosterChargeTarget}$src"
+            }
             else -> "?"
         }
         val p1Entry = p.selectedPerkIds?.first?.let { PerkCatalog.findById(it) }
@@ -1450,6 +1568,7 @@ class OverlayControlView(
         val COLOR_DARK_CARD_BG = Color.parseColor("#212834")
         val COLOR_DARK_CARD_STROKE = Color.parseColor("#2E3746")
         val COLOR_ORANGE_DARK_BG = Color.parseColor("#2C1D15")
+        val COLOR_EMERALD_DARK_BG = Color.parseColor("#103A2E")
         val COLOR_PURPLE_DARK_BG = Color.parseColor("#251D3A")
         val COLOR_CYAN = Color.parseColor("#38BDF8")
         val COLOR_CYAN_STROKE = Color.parseColor("#7DD3FC")

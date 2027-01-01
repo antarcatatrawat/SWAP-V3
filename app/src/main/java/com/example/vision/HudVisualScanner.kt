@@ -217,18 +217,18 @@ object HudVisualScanner {
                 exBounds
             )
 
-            // Scan horizontal charge bar strip (left half of tray)
-            val chargeStripTop = bottomStartY + (trayH * 0.35f).toInt()
-            val chargeStripBot = bottomStartY + (trayH * 0.85f).toInt()
+            // Scan horizontal charge bar strip along bottom track (shifted right of left icon rim to prevent artwork bleed)
+            val chargeStripTop = bottomStartY + (trayH * 0.58f).toInt()
+            val chargeStripBot = bottomStartY + (trayH * 0.90f).toInt()
             val chargeScan = scanBoosterChargeBar(
                 argbPixels, imageWidth, imageHeight,
-                trayX(0.07f), chargeStripTop,
+                trayX(0.14f), chargeStripTop,
                 trayX(0.45f), chargeStripBot,
                 exBounds
             )
             boosterFill = chargeScan.fillRatio
             visualReady = chargeScan.isFullReadyGlow ||
-                (boosterFill >= 0.88f && (boosterStats.goldRatio >= 0.08f || boosterStats.brightCyanOrBlueRatio >= 0.25f))
+                (boosterFill >= 0.92f && (boosterStats.goldRatio >= 0.12f || boosterStats.brightCyanOrBlueRatio >= 0.38f))
 
             tierHint = classifyTierFromTrayStats(boosterStats)
 
@@ -431,6 +431,7 @@ object HudVisualScanner {
         val cols = 16
         val colW = ((x1 - x0) / cols.toFloat()).coerceAtLeast(1f)
         var activeCols = 0
+        var blueCols = 0
         var goldGlowCols = 0
         var contiguousPrefix = 0
         var gapUsed = false
@@ -454,6 +455,7 @@ object HudVisualScanner {
                 activeCols++
                 val isBlue = blueHits * 3 >= samples
                 val isGold = goldHits * 3 >= samples
+                if (isBlue) blueCols++
                 if (isGold) goldGlowCols++
                 if (!stopped) {
                     if (isBlue || isGold) {
@@ -468,7 +470,8 @@ object HudVisualScanner {
             }
         }
         val ratio = if (activeCols == 0) 0f else (contiguousPrefix.toFloat() / activeCols).coerceIn(0f, 1f)
-        val readyGlow = (activeCols >= 6 && (goldGlowCols.toFloat() / activeCols) >= 0.45f) || ratio >= 0.90f
+        val readyGlow = (activeCols >= 6 && (goldGlowCols.toFloat() / activeCols) >= 0.45f) ||
+            (activeCols >= 6 && ratio >= 0.92f && (blueCols >= activeCols * 0.85f || goldGlowCols >= 2))
         return ChargeBarScan(ratio, readyGlow)
     }
 

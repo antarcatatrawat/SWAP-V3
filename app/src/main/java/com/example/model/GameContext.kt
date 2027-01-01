@@ -138,9 +138,9 @@ enum class EngineSpeedPreset(
     val mcBeamR1Samples: Int = 0,
     val mcBeamR2Samples: Int = 0
 ) {
-    BALANCED("Seimbang ≤480 ms", 480L, 8, 20, 4, 8, 5, mcBeamR1Samples = 2, mcBeamR2Samples = 6),
+    BALANCED("Seimbang ≤550 ms", 550L, 10, 26, 5, 10, 6, mcBeamR1Samples = 4, mcBeamR2Samples = 10),
     FLASH("Kilat ≤250 ms", 250L, 0, 0, 0, 3, 2, mcBeamR1Samples = 0, mcBeamR2Samples = 0),
-    DEEP("Dalam ≤720 ms", 720L, 12, 32, 5, 10, 6, mcBeamR1Samples = 6, mcBeamR2Samples = 16)
+    DEEP("Dalam ≤1.1 s", 1100L, 16, 44, 6, 12, 8, mcBeamR1Samples = 8, mcBeamR2Samples = 20)
 }
 
 enum class ThermalLevel(
@@ -179,10 +179,11 @@ data class KillSwitchConfig(
     val enableOpponentExpectimax: Boolean = true,
     val enableTimingAdvisor: Boolean = true,
     val enableSpecialDetector: Boolean = true,
+    val enableSpecialCrossCheck: Boolean = true,
     val enableAutoHideNonGame: Boolean = true,
     val enableHapticTurnAlert: Boolean = false,
     val autoFlashOnTimerMode: Boolean = true,
-    val speedPreset: EngineSpeedPreset = EngineSpeedPreset.BALANCED
+    val speedPreset: EngineSpeedPreset = EngineSpeedPreset.DEEP
 )
 
 data class HudLocks(
@@ -215,7 +216,10 @@ data class LastSetupSnapshot(
     val energizedColors: Set<PieceColor> = emptySet(),
     val extraMoveMinMatch: Int = 4,
     val mutationLabVariant: MutationLabVariant = MutationLabVariant.SOLO,
-    val soloQuestSubModeId: String? = null
+    val soloQuestSubModeId: String? = null,
+    val activeTargetColumn: Int? = null,
+    val activeMutations: Set<PermanentMutation> = emptySet(),
+    val totalRounds: Int? = null
 )
 
 data class EventParameters(
@@ -238,6 +242,7 @@ data class EventParameters(
     val activeBoosterId: String? = null,
     val isBoosterReady: Boolean = false,
     val boosterActivationsThisTurn: Int = 0,
+    val boosterActivationsThisRound: Int = 0,
     val boosterFillerColors: Set<PieceColor> = setOf(PieceColor.BLUE),
     val hotColor: PieceColor? = null,
     val hotColorValues: Map<PieceColor, Int> = mapOf(
@@ -272,6 +277,7 @@ data class EventParameters(
     val selectedPerkIds: Pair<String?, String?>? = null,
     val boosterChargeCurrent: Int? = null,
     val boosterChargeTarget: Int? = null,
+    val isBoosterChargeEstimated: Boolean = false,
     val boosterTierHint: BoosterTier? = null,
     val perk1Available: Boolean = true,
     val perk2Available: Boolean = true,

@@ -268,7 +268,8 @@ data class StabilizedBoosterStatus(
     val boosterReady: Boolean,
     val chargeCurrent: Int?,
     val chargeTarget: Int?,
-    val activationDetected: Boolean
+    val activationDetected: Boolean,
+    val isEstimatedFromBar: Boolean = false
 )
 
 class BoosterStabilityTracker {
@@ -281,35 +282,60 @@ class BoosterStabilityTracker {
         visual: HudVisualScanResult?,
         ocrCharge: BoosterChargeReading?,
         manualLocked: Boolean,
-        manualReadyValue: Boolean
+        manualReadyValue: Boolean,
+        expectedTargetCost: Int? = null
     ): StabilizedBoosterStatus {
+        val authoritativeTarget = expectedTargetCost?.coerceIn(2, 14)
+
         if (manualLocked) {
             committedReady = manualReadyValue
             pendingReady = null
             pendingCount = 0
+            val target = authoritativeTarget ?: ocrCharge?.target ?: committedCharge?.target
+            val cur = when {
+                manualReadyValue -> target
+                ocrCharge != null && !ocrCharge.isReady -> ocrCharge.current
+                committedCharge != null && !committedCharge!!.isReady -> committedCharge!!.current
+                visual != null && visual.hasBottomTrayVisible && target != null ->
+                    kotlin.math.round(visual.boosterChargeFillRatio.coerceIn(0f, 0.94f) * target)
+                        .toInt()
+                        .coerceIn(0, (target - 1).coerceAtLeast(0))
+                target != null -> 0
+                else -> null
+            }
+            val est = !manualReadyValue && ocrCharge == null &&
+                (committedCharge == null || committedCharge!!.isReady) &&
+                visual != null && visual.hasBottomTrayVisible
             return StabilizedBoosterStatus(
                 boosterReady = manualReadyValue,
-                chargeCurrent = ocrCharge?.current ?: committedCharge?.current,
-                chargeTarget = ocrCharge?.target ?: committedCharge?.target,
-                activationDetected = false
+                chargeCurrent = cur,
+                chargeTarget = target,
+                activationDetected = false,
+                isEstimatedFromBar = est
             )
         }
 
-        if (ocrCharge != null) {
+        val ocrMatchesExpected = ocrCharge != null && (
+            authoritativeTarget == null ||
+                ocrCharge.target == authoritativeTarget ||
+                kotlin.math.abs(ocrCharge.target - authoritativeTarget) <= 1
+            )
+        if (ocrCharge != null && (ocrMatchesExpected || !ocrCharge.isReady)) {
             committedCharge = ocrCharge
         }
 
         val rawReady: Boolean? = when {
-            ocrCharge != null -> ocrCharge.isReady
+            ocrCharge != null && (ocrMatchesExpected || !ocrCharge.isReady) -> ocrCharge.isReady
             visual != null && visual.hasBottomTrayVisible -> visual.visualBoosterReady
             else -> null
         }
 
         if (rawReady == null) {
-            return StabilizedBoosterStatus(
-                boosterReady = committedReady ?: false,
-                chargeCurrent = committedCharge?.current,
-                chargeTarget = committedCharge?.target,
+            return buildOutput(
+                ready = committedReady ?: false,
+                ocrCharge = ocrCharge,
+                visual = visual,
+                authoritativeTarget = authoritativeTarget,
                 activationDetected = false
             )
         }
@@ -318,10 +344,11 @@ class BoosterStabilityTracker {
             committedReady = rawReady
             pendingReady = null
             pendingCount = 0
-            return StabilizedBoosterStatus(
-                boosterReady = rawReady,
-                chargeCurrent = committedCharge?.current,
-                chargeTarget = committedCharge?.target,
+            return buildOutput(
+                ready = rawReady,
+                ocrCharge = ocrCharge,
+                visual = visual,
+                authoritativeTarget = authoritativeTarget,
                 activationDetected = false
             )
         }
@@ -329,10 +356,11 @@ class BoosterStabilityTracker {
         if (rawReady == committedReady) {
             pendingReady = null
             pendingCount = 0
-            return StabilizedBoosterStatus(
-                boosterReady = rawReady,
-                chargeCurrent = committedCharge?.current,
-                chargeTarget = committedCharge?.target,
+            return buildOutput(
+                ready = rawReady,
+                ocrCharge = ocrCharge,
+                visual = visual,
+                authoritativeTarget = authoritativeTarget,
                 activationDetected = false
             )
         }
@@ -344,9 +372,9 @@ class BoosterStabilityTracker {
             pendingCount = 1
         }
 
-        // Exact OCR x/y drop from full to 0..2 confirms activation immediately; visual-only waits 2 frames
-        val strongOcrFlip = ocrCharge != null && (
-            (rawReady && ocrCharge.current >= ocrCharge.target) ||
+        // Exact OCR x/y matching plausible target confirms immediately; suspicious tiny fractions (e.g. 2/2, 3/3 when target=7) require 2 frames
+        val strongOcrFlip = ocrCharge != null && ocrMatchesExpected && (
+            (rawReady && ocrCharge.target >= 4 && ocrCharge.current >= ocrCharge.target) ||
                 (!rawReady && ocrCharge.current <= 2)
             )
         return if (pendingCount >= 2 || strongOcrFlip) {
@@ -354,20 +382,80 @@ class BoosterStabilityTracker {
             committedReady = rawReady
             pendingReady = null
             pendingCount = 0
-            StabilizedBoosterStatus(
-                boosterReady = rawReady,
-                chargeCurrent = committedCharge?.current,
-                chargeTarget = committedCharge?.target,
-                activationDetected = wasReady && !rawReady
+            val activationDetected = wasReady && !rawReady
+            if (activationDetected && (ocrCharge == null || ocrCharge.isReady)) {
+                committedCharge = null
+            }
+            buildOutput(
+                ready = rawReady,
+                ocrCharge = ocrCharge,
+                visual = visual,
+                authoritativeTarget = authoritativeTarget,
+                activationDetected = activationDetected
             )
         } else {
-            StabilizedBoosterStatus(
-                boosterReady = committedReady == true,
-                chargeCurrent = committedCharge?.current,
-                chargeTarget = committedCharge?.target,
+            buildOutput(
+                ready = committedReady == true,
+                ocrCharge = ocrCharge,
+                visual = visual,
+                authoritativeTarget = authoritativeTarget,
                 activationDetected = false
             )
         }
+    }
+
+    private fun buildOutput(
+        ready: Boolean,
+        ocrCharge: BoosterChargeReading?,
+        visual: HudVisualScanResult?,
+        authoritativeTarget: Int?,
+        activationDetected: Boolean
+    ): StabilizedBoosterStatus {
+        if (!ready && committedCharge?.isReady == true) {
+            committedCharge = null
+        }
+        val target = authoritativeTarget ?: committedCharge?.target ?: ocrCharge?.target
+        if (ready) {
+            return StabilizedBoosterStatus(
+                boosterReady = true,
+                chargeCurrent = target ?: committedCharge?.current,
+                chargeTarget = target,
+                activationDetected = activationDetected,
+                isEstimatedFromBar = false
+            )
+        }
+        val freshExact = committedCharge?.takeIf { !it.isReady }
+        if (freshExact != null) {
+            val maxCur = (target ?: freshExact.target) - 1
+            return StabilizedBoosterStatus(
+                boosterReady = false,
+                chargeCurrent = freshExact.current.coerceIn(0, maxCur.coerceAtLeast(0)),
+                chargeTarget = target ?: freshExact.target,
+                activationDetected = activationDetected,
+                isEstimatedFromBar = false
+            )
+        }
+        // Fallback: estimate current charge from calibrated visual fillRatio when OCR x/y is absent
+        if (visual != null && visual.hasBottomTrayVisible) {
+            val estTarget = target ?: 7
+            val estCur = kotlin.math.round(visual.boosterChargeFillRatio.coerceIn(0f, 0.94f) * estTarget)
+                .toInt()
+                .coerceIn(0, (estTarget - 1).coerceAtLeast(0))
+            return StabilizedBoosterStatus(
+                boosterReady = false,
+                chargeCurrent = estCur,
+                chargeTarget = target,
+                activationDetected = activationDetected,
+                isEstimatedFromBar = true
+            )
+        }
+        return StabilizedBoosterStatus(
+            boosterReady = false,
+            chargeCurrent = if (activationDetected) 0 else null,
+            chargeTarget = target,
+            activationDetected = activationDetected,
+            isEstimatedFromBar = false
+        )
     }
 
     fun reset() {

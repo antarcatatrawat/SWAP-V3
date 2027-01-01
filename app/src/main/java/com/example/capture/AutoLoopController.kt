@@ -13,6 +13,7 @@ data class AutoLoopSnapshot(
     val clearRecommendations: Boolean = false,
     val isNonGameHidden: Boolean = false,
     val boosterActivationsThisTurn: Int = 0,
+    val boosterActivationsThisRound: Int = 0,
     val isNewMatchDetected: Boolean = false,
     val stopReason: AutoLoopStopReason? = null,
     val statusMessage: String = "Siap",
@@ -39,6 +40,7 @@ class AutoLoopController(
     private var latestObservedSignature: Long? = null
     private var consecutiveScoreResetCount: Int = 0
     private var preResetScoreBaseline: Int? = null
+    private var lastSeenRoundForActivations: Int? = null
 
     internal data class Memento(
         val snap: AutoLoopSnapshot,
@@ -72,6 +74,7 @@ class AutoLoopController(
         latestObservedSignature = null
         consecutiveScoreResetCount = 0
         preResetScoreBaseline = null
+        lastSeenRoundForActivations = null
         snap = AutoLoopSnapshot()
         return snap
     }
@@ -173,11 +176,13 @@ class AutoLoopController(
         lastMoveCueActive = false
         consecutiveScoreResetCount = 0
         preResetScoreBaseline = null
+        lastSeenRoundForActivations = null
         snap = snap.copy(
             state = AutoLoopState.WAIT_TURN,
             markerVisible = false,
             clearRecommendations = true,
             boosterActivationsThisTurn = 0,
+            boosterActivationsThisRound = 0,
             isNewMatchDetected = false,
             statusMessage = "Lobi terdeteksi"
         )
@@ -228,10 +233,19 @@ class AutoLoopController(
         currentScore: Int,
         boosterReady: Boolean?,
         unknownRatio: Float,
-        nowMs: Long = 0L
+        nowMs: Long = 0L,
+        currentRound: Int? = null
     ): AutoLoopSnapshot {
         val newMatch = isNewMatchTransition(movesRemaining, currentScore, allowScoreResetIncrement = true)
+        val roundAdvanced = !newMatch && currentRound != null &&
+            lastSeenRoundForActivations != null && currentRound > lastSeenRoundForActivations!!
+        if (newMatch) {
+            lastSeenRoundForActivations = currentRound
+        } else if (currentRound != null && (lastSeenRoundForActivations == null || currentRound > lastSeenRoundForActivations!!)) {
+            lastSeenRoundForActivations = currentRound
+        }
         var activations = if (newMatch) 0 else snap.boosterActivationsThisTurn
+        var roundActivations = if (newMatch || roundAdvanced) 0 else snap.boosterActivationsThisRound
         var cue = snap.pendingHapticCue
 
         if (newMatch) {
@@ -245,6 +259,7 @@ class AutoLoopController(
         if (!newMatch && !wasOpponentTurn) {
             if (wasBoosterReady == true && boosterReady == false) {
                 activations++
+                roundActivations++
             } else if (wasBoosterReady == false && boosterReady == true && cue == null) {
                 cue = HapticCue.BOOSTER_READY
             }
@@ -270,6 +285,7 @@ class AutoLoopController(
             markerVisible = if (movesRemaining == 0) false else snap.markerVisible,
             clearRecommendations = shouldClear,
             boosterActivationsThisTurn = activations,
+            boosterActivationsThisRound = roundActivations,
             isNewMatchDetected = newMatch,
             pendingHapticCue = cue
         )
@@ -287,11 +303,20 @@ class AutoLoopController(
         currentScore: Int,
         boosterReady: Boolean?,
         nowMs: Long = 0L,
-        stabilizingReason: String? = null
+        stabilizingReason: String? = null,
+        currentRound: Int? = null
     ): AutoLoopSnapshot {
         latestObservedSignature = boardSignature
         val newMatch = isNewMatchTransition(movesRemaining, currentScore, allowScoreResetIncrement = false)
+        val roundAdvanced = !newMatch && currentRound != null &&
+            lastSeenRoundForActivations != null && currentRound > lastSeenRoundForActivations!!
+        if (newMatch) {
+            lastSeenRoundForActivations = currentRound
+        } else if (currentRound != null && (lastSeenRoundForActivations == null || currentRound > lastSeenRoundForActivations!!)) {
+            lastSeenRoundForActivations = currentRound
+        }
         var activations = if (newMatch) 0 else snap.boosterActivationsThisTurn
+        var roundActivations = if (newMatch || roundAdvanced) 0 else snap.boosterActivationsThisRound
         var cue = snap.pendingHapticCue
 
         if (newMatch) {
@@ -317,6 +342,7 @@ class AutoLoopController(
                 markerVisible = false,
                 clearRecommendations = true,
                 boosterActivationsThisTurn = 0,
+                boosterActivationsThisRound = roundActivations,
                 isNewMatchDetected = newMatch,
                 pendingHapticCue = cue,
                 statusMessage = "Giliran lawan"
@@ -332,6 +358,7 @@ class AutoLoopController(
         if (!newMatch && !isPaused) {
             if (wasBoosterReady == true && boosterReady == false) {
                 activations++
+                roundActivations++
             } else if (wasBoosterReady == false && boosterReady == true && cue == null) {
                 cue = HapticCue.BOOSTER_READY
             }
@@ -360,6 +387,7 @@ class AutoLoopController(
                 markerVisible = false,
                 clearRecommendations = true,
                 boosterActivationsThisTurn = activations,
+                boosterActivationsThisRound = roundActivations,
                 isNewMatchDetected = newMatch,
                 pendingHapticCue = cue,
                 statusMessage = "Di luar game — penanda disembunyikan"
@@ -373,6 +401,7 @@ class AutoLoopController(
                 markerVisible = false,
                 clearRecommendations = false,
                 boosterActivationsThisTurn = activations,
+                boosterActivationsThisRound = roundActivations,
                 isNewMatchDetected = newMatch,
                 pendingHapticCue = cue,
                 statusMessage = "Dijeda"
@@ -388,6 +417,7 @@ class AutoLoopController(
                 markerVisible = false,
                 clearRecommendations = true,
                 boosterActivationsThisTurn = activations,
+                boosterActivationsThisRound = roundActivations,
                 isNewMatchDetected = newMatch,
                 pendingHapticCue = cue,
                 statusMessage = "0 langkah — Game Over"
@@ -407,6 +437,7 @@ class AutoLoopController(
                 markerVisible = false,
                 clearRecommendations = true,
                 boosterActivationsThisTurn = activations,
+                boosterActivationsThisRound = roundActivations,
                 isNewMatchDetected = newMatch,
                 pendingHapticCue = cue,
                 statusMessage = "Papan berubah — menunggu stabil"
@@ -423,6 +454,7 @@ class AutoLoopController(
                 markerVisible = true,
                 clearRecommendations = false,
                 boosterActivationsThisTurn = activations,
+                boosterActivationsThisRound = roundActivations,
                 isNewMatchDetected = newMatch,
                 pendingHapticCue = cue
             )
@@ -442,6 +474,7 @@ class AutoLoopController(
                 markerVisible = false,
                 clearRecommendations = true,
                 boosterActivationsThisTurn = activations,
+                boosterActivationsThisRound = roundActivations,
                 isNewMatchDetected = newMatch,
                 pendingHapticCue = cue,
                 statusMessage = waitMsg
@@ -455,6 +488,7 @@ class AutoLoopController(
             markerVisible = false,
             clearRecommendations = false,
             boosterActivationsThisTurn = activations,
+            boosterActivationsThisRound = roundActivations,
             isNewMatchDetected = newMatch,
             pendingHapticCue = cue,
             statusMessage = "Menghitung langkah..."
@@ -559,6 +593,7 @@ class AutoLoopController(
         val prevMoves = lastObservedMoves
         val movesRefilledFromZero = movesRemaining != null &&
             prevMoves != null &&
+            prevMoves <= 2 &&
             movesRemaining >= prevMoves + 3 &&
             currentScore <= 40
         return scoreResetConfirmed || movesRefilledFromZero

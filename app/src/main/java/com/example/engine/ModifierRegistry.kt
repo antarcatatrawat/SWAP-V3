@@ -142,7 +142,8 @@ object ModifierRegistry {
                 }
                 ModifierId.RAMP_UP -> {
                     val maxCap = strategy.maxActivationsPerRound
-                    val canActivateMore = maxCap == null || params.boosterActivationsThisTurn < maxCap
+                    val roundActivations = maxOf(params.boosterActivationsThisRound, params.boosterActivationsThisTurn)
+                    val canActivateMore = maxCap == null || roundActivations < maxCap
                     if (canActivateMore && !params.isBoosterReady && sim.chargeBlueLower >= 3) {
                         delta += 6.0
                         reasons += "Ramp Up: butuh lebih banyak biru tiap aktivasi"

@@ -408,7 +408,7 @@ object RecommendationEngineV2 {
             if (canRunMc) {
                 val mcBeamR1 = if (killSwitch.enableBeam2Ply) minOf(activePreset.mcBeamR1Samples, effectiveMcR1) else 0
                 val mcBeamR2 = if (killSwitch.enableBeam2Ply) minOf(activePreset.mcBeamR2Samples, effectiveMcR2) else 0
-                val mcBeamFollowLimit = if (activePreset == EngineSpeedPreset.DEEP) 6 else 4
+                val mcBeamFollowLimit = if (activePreset == EngineSpeedPreset.DEEP) 8 else 5
                 val mcExpectimaxActive = killSwitch.enableOpponentExpectimax && strategy.useOpponentExpectimax
                 val mcExpectimaxR1 = if (mcExpectimaxActive) minOf(4, effectiveMcR1) else 0
                 val mcExpectimaxR2 = if (mcExpectimaxActive) minOf(8, effectiveMcR2) else 0
@@ -1096,7 +1096,8 @@ object RecommendationEngineV2 {
         params: EventParameters
     ): Int {
         val maxCap = strategy.maxActivationsPerRound
-        val canActivateMore = maxCap == null || params.boosterActivationsThisTurn < maxCap
+        val roundActivations = maxOf(params.boosterActivationsThisRound, params.boosterActivationsThisTurn)
+        val canActivateMore = maxCap == null || roundActivations < maxCap
         val wantsCharge = (!params.isBoosterReady && canActivateMore) ||
             (com.example.model.ModifierId.RAMP_UP in strategy.effectiveModifiers && canActivateMore)
         val highValueCreated = sim.createdSpecials.any {
@@ -1105,7 +1106,7 @@ object RecommendationEngineV2 {
         return when {
             sim.extraMoveCount > 0 -> 2
             sim.isSpecialComboSwap || highValueCreated || sim.lavaTriggeredCols.isNotEmpty() ||
-                (sim.chargeBlueLower > 0 && wantsCharge) -> 3
+                ((sim.chargeBlueLower + sim.chestChargeBonus) > 0 && wantsCharge) -> 3
             sim.createdSpecials.isNotEmpty() || sim.triggeredSpecials.isNotEmpty() ||
                 sim.mushroomsTriggered > 0 || sim.chestChargeBonus > 0 -> 4
             sim.destroyedCount > 0 || sim.cascadeWaves > 1 || sim.thawedFrozenCount > 0 ||
@@ -1194,7 +1195,8 @@ object RecommendationEngineV2 {
 
         // When booster bar is already full (or round activation cap reached), redundant energy gain loses value
         val maxCap = strategy.maxActivationsPerRound
-        val canActivateMore = maxCap == null || params.boosterActivationsThisTurn < maxCap
+        val roundActivations = maxOf(params.boosterActivationsThisRound, params.boosterActivationsThisTurn)
+        val canActivateMore = maxCap == null || roundActivations < maxCap
         val hasMoreChargeValue = canActivateMore &&
             (com.example.model.ModifierId.RAMP_UP in strategy.effectiveModifiers ||
                 com.example.model.ModifierId.LIMITED_ACTIVATIONS in strategy.effectiveModifiers)
@@ -1214,20 +1216,21 @@ object RecommendationEngineV2 {
         val isRampUpActive = com.example.model.ModifierId.RAMP_UP in strategy.effectiveModifiers
         if (!params.isBoosterReady) {
             val remaining = loadout.remainingChargeNeeded
-            if (sim.chargeBlueLower >= remaining) {
+            val effectiveChargeGain = sim.chargeBlueLower + sim.chestChargeBonus
+            if (effectiveChargeGain >= remaining) {
                 val breakBonus = if (loadout.snowballSelfCharge || remaining <= 3) 26.0 else 18.0
                 loadoutAdj += breakBonus * (if (loadout.conflictWithColorCrush) 0.55 else 1.0)
                 loadoutReasons += "Penuhi bar ${loadout.booster?.shortName ?: "booster"}"
             }
-            if (sim.chargeBlueLower > 0) {
+            if (effectiveChargeGain > 0) {
                 loadoutAdj += (loadout.boosterFillerBias - 1.0) * sim.chargeBlueLower * weights.boosterChargeWeight
-                if (sim.chargeBlueLower < remaining) {
-                    val progressFraction = minOf(sim.chargeBlueLower, remaining).toDouble() / maxOf(1, remaining)
+                if (effectiveChargeGain < remaining) {
+                    val progressFraction = minOf(effectiveChargeGain, remaining).toDouble() / maxOf(1, remaining)
                     loadoutAdj += progressFraction * 8.0
                     loadoutReasons += "Isi bar ${loadout.booster?.shortName ?: "booster"}"
                 }
             }
-            if (loadout.hasEnergyBoost && sim.destroyedCount >= maxOf(5, remaining) && sim.chargeBlueLower < remaining) {
+            if (loadout.hasEnergyBoost && sim.destroyedCount >= maxOf(5, remaining) && effectiveChargeGain < remaining) {
                 loadoutAdj += 16.0
                 loadoutReasons += "Cocok Energy Boost (+penuh)"
             }
@@ -1591,7 +1594,7 @@ object RecommendationEngineV2 {
     private fun isLowConfidenceInput(content: CellContent): Boolean = when (content) {
         is CellContent.ColorPiece -> content.uncertainKind || !content.confidence.isFinite() ||
             content.confidence < MIN_RECOMMENDATION_CONFIDENCE
-        is CellContent.SpecialPiece -> !content.confidence.isFinite() ||
+        is CellContent.SpecialPiece -> content.uncertainKind || !content.confidence.isFinite() ||
             content.confidence < MIN_RECOMMENDATION_CONFIDENCE
         CellContent.Empty, CellContent.Unknown -> true
     }
@@ -1607,7 +1610,7 @@ object RecommendationEngineV2 {
         is CellContent.SpecialPiece -> {
             val base = if (!content.confidence.isFinite()) 0.35 else (MIN_RECOMMENDATION_CONFIDENCE - content.confidence).toDouble()
             val beliefRisk = content.belief?.let { b -> (1.0f - b.specialProb).coerceIn(0f, 0.35f).toDouble() * 0.4 } ?: 0.0
-            maxOf(base, beliefRisk).coerceIn(0.05, 0.48)
+            maxOf(base, if (content.uncertainKind) 0.16 else 0.05, beliefRisk).coerceIn(0.05, 0.48)
         }
         CellContent.Empty, CellContent.Unknown -> 0.35
     }
@@ -1622,7 +1625,8 @@ object RecommendationEngineV2 {
                     cell.confidence.toBits().toLong() xor
                         (if (cell.uncertainKind) 0x4000000000000000L else 0L) xor bCode
                 }
-                is CellContent.SpecialPiece -> cell.confidence.toBits().toLong() xor 0x2000000000000000L
+                is CellContent.SpecialPiece -> cell.confidence.toBits().toLong() xor
+                    (if (cell.uncertainKind) 0x6000000000000000L else 0x2000000000000000L)
                 CellContent.Empty -> 1L
                 CellContent.Unknown -> 2L
             }

@@ -418,6 +418,15 @@ class LiveCaptureService : Service() {
                     }
                 }
                 if (st.isPaused) {
+                    if (st.isBoardFrozenForCorrection &&
+                        st.forceRecalcTrigger != 0L &&
+                        st.forceRecalcTrigger != lastRecalcTrigger
+                    ) {
+                        lastRecalcTrigger = st.forceRecalcTrigger
+                        processorMutex.withLock {
+                            frameProcessor.processNullFrameForceRecalc(cfg, st)
+                        }
+                    }
                     wasPaused = true
                     delay(350L)
                     continue
@@ -468,11 +477,17 @@ class LiveCaptureService : Service() {
                     }
                 }
 
-                val intervalMs = when (st.thermalLevel) {
+                val latestSt = LiveCaptureSessionBus.state.value
+                val baseIntervalMs = when (latestSt.thermalLevel) {
                     ThermalLevel.NORMAL -> 320L
                     ThermalLevel.LIGHT -> 420L
                     ThermalLevel.MODERATE -> 550L
                     ThermalLevel.SEVERE -> 750L
+                }
+                val intervalMs = when {
+                    latestSt.isNonGameHidden -> maxOf(baseIntervalMs, 900L)
+                    latestSt.status == CaptureStatus.OPPONENT_TURN -> maxOf(baseIntervalMs, 550L)
+                    else -> baseIntervalMs
                 }
                 delay(intervalMs)
             }

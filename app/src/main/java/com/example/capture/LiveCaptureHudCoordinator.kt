@@ -72,6 +72,7 @@ internal class LiveCaptureHudCoordinator(
     private var visualOppTurnStartedMs: Long = 0L
     private var lastOcrTimeMs: Long = 0L
     private var lastUnlockMatchTrigger: Long = 0L
+    private var lastManualPinSyncTrigger: Long = 0L
     private var lastManualPerk1Nano: Long = 0L
     private var lastManualPerk2Nano: Long = 0L
     private var consecutiveZeroMovesCount: Int = 0
@@ -97,13 +98,9 @@ internal class LiveCaptureHudCoordinator(
 
     fun currentLockPhase(): MatchLockPhase = matchLock.current().phase
 
-    fun bannerMatchesGame(unknownRatio: Float): Boolean = unknownRatio < 0.85f && (
-        lastBannerText.contains("match", ignoreCase = true) ||
-            lastBannerText.contains("solo", ignoreCase = true) ||
-            lastBannerText.contains("pvp", ignoreCase = true) ||
-            lastBannerText.contains("rally", ignoreCase = true) ||
-            lastBannerText.contains("heist", ignoreCase = true)
-        )
+    fun bannerMatchesGame(unknownRatio: Float): Boolean = unknownRatio < 0.85f && GAME_BANNER_KEYWORDS.any {
+        lastBannerText.contains(it, ignoreCase = true)
+    }
 
     fun resetForNewSession(cfg: LiveCaptureConfig, st: LiveCaptureState, nowMs: Long) {
         val targetEntry = cfg.params.selectedOfficialModeId?.let { OfficialModeCatalog.findById(it) }
@@ -116,8 +113,11 @@ internal class LiveCaptureHudCoordinator(
             initialPerk1Id = cfg.params.selectedPerkIds?.first,
             initialPerk2Id = cfg.params.selectedPerkIds?.second,
             isPinned = st.isAutoModePinned,
+            isLoadoutPinned = st.isAutoLoadoutPinned,
             nowMs = nowMs
         )
+        lastManualPinSyncTrigger = st.manualPinSyncTrigger
+        lastUnlockMatchTrigger = st.unlockMatchTrigger
         activeStrip = cfg.pipStrip
     }
 
@@ -133,6 +133,32 @@ internal class LiveCaptureHudCoordinator(
             lastLoadoutText = ""
             lastObservedBoardColors = null
             ocrBurstUntilMs = nowMs + 2_500L
+            digestReset = true
+        }
+        if (st.manualPinSyncTrigger != 0L && st.manualPinSyncTrigger != lastManualPinSyncTrigger) {
+            lastManualPinSyncTrigger = st.manualPinSyncTrigger
+            val cfg = LiveCaptureSessionBus.config.value
+            val p = st.effectiveParams
+            val targetMode = p.selectedOfficialModeId?.let { OfficialModeCatalog.findById(it)?.baseEngineMode } ?: cfg.mode
+            matchLock.syncManualPin(
+                mode = targetMode,
+                officialModeId = p.selectedOfficialModeId,
+                modifiers = p.activeModifiers,
+                boosterId = p.activeBoosterId,
+                perk1Id = p.selectedPerkIds?.first,
+                perk2Id = p.selectedPerkIds?.second,
+                pinMode = st.isAutoModePinned,
+                pinLoadout = st.isAutoLoadoutPinned,
+                nowMs = nowMs
+            )
+            if (!st.isAutoModePinned) {
+                modeStabilityTracker.reset()
+                lastBannerText = ""
+            }
+            if (!st.isAutoLoadoutPinned) {
+                lastLoadoutText = ""
+            }
+            ocrBurstUntilMs = nowMs + 2_000L
             digestReset = true
         }
         st.perk1ManualState?.let { (stamp, avail) ->
@@ -163,7 +189,7 @@ internal class LiveCaptureHudCoordinator(
         modeStabilityTracker.reset()
         boosterTracker.reset()
         perkTracker.reset()
-        matchLock.unlockForRescan()
+        matchLock.onNewMatchReset()
         lastBannerText = ""
         lastBannerSeenMs = 0L
         lastLoadoutText = ""
@@ -257,6 +283,8 @@ internal class LiveCaptureHudCoordinator(
         lastObservedOppScore = null
         lastObservedPlayerScoreForOppCue = null
         lastObservedMovesForOppCue = null
+        lastManualPinSyncTrigger = 0L
+        lastUnlockMatchTrigger = 0L
         resetMoveGuardState()
         activeStrip = null
         pendingLocatedStrip = null
@@ -415,11 +443,17 @@ internal class LiveCaptureHudCoordinator(
                 currentActiveMode = effectiveMode,
                 currentActiveOfficialId = st.effectiveParams.selectedOfficialModeId
             )
+            val knownBoosterId = if (st.isAutoLoadoutPinned) cfg.params.activeBoosterId else st.effectiveParams.activeBoosterId
+            val expectedCost = com.example.model.BoosterCatalog.effectiveChargeCost(
+                com.example.model.BoosterCatalog.findById(knownBoosterId),
+                st.effectiveParams
+            )
             val boosterStatus = boosterTracker.observe(
                 visual = visualHud,
                 ocrCharge = bundle.boosterCharge,
                 manualLocked = st.hudLocks.boosterLocked,
-                manualReadyValue = st.effectiveParams.isBoosterReady
+                manualReadyValue = st.effectiveParams.isBoosterReady,
+                expectedTargetCost = expectedCost
             )
             val rawLoadoutDet = LoadoutDetector.detectFromText(
                 rawLoadoutText = if (lockSnapNow.isLoadoutFrozen && !isLobbyLike) "" else lastLoadoutText,
@@ -581,13 +615,21 @@ internal class LiveCaptureHudCoordinator(
                     activeBoosterIsPowerUp = resolvedBoosterId != null && resolvedBoosterId in cfg.powerUpBoosterIds,
                     selectedPerkIds = nextPerks,
                     isBoosterReady = nextReady,
-                    boosterChargeCurrent = boosterStatus.chargeCurrent ?: loadoutDet.boosterChargeCurrent,
+                    boosterChargeCurrent = if (cur.hudLocks.boosterLocked) {
+                        if (nextReady) (boosterStatus.chargeTarget ?: p.boosterChargeTarget) else (boosterStatus.chargeCurrent ?: p.boosterChargeCurrent)
+                    } else {
+                        boosterStatus.chargeCurrent ?: loadoutDet.boosterChargeCurrent
+                    },
                     boosterChargeTarget = boosterStatus.chargeTarget ?: loadoutDet.boosterChargeTarget,
+                    isBoosterChargeEstimated = boosterStatus.isEstimatedFromBar,
                     boosterTierHint = loadoutDet.boosterTierHint ?: p.boosterTierHint,
                     perk1Available = stabilizedPerksPreview.perk1Available,
                     perk2Available = stabilizedPerksPreview.perk2Available,
                     boosterActivationsThisTurn = autoLoop.current().boosterActivationsThisTurn,
-                    hotColor = if (curStrategy.effectiveModeId == "hot_color") (visualHud.detectedHotColorHint ?: p.hotColor) else p.hotColor,
+                    boosterActivationsThisRound = autoLoop.current().boosterActivationsThisRound,
+                    hotColor = if (curStrategy.effectiveModeId == "hot_color") {
+                        if (cur.isAutoModePinned && p.hotColor != null) p.hotColor else (visualHud.detectedHotColorHint ?: p.hotColor)
+                    } else p.hotColor,
                     inPartyGreenZone = visualHud.inGreenZoneHint ?: p.inPartyGreenZone,
                     movesRemaining = when {
                         cur.hudLocks.movesLocked -> p.movesRemaining
@@ -622,31 +664,41 @@ internal class LiveCaptureHudCoordinator(
             hudMetricsUpdated = true
         } else {
             val visualBooster = if (visualHud.hasBottomTrayVisible) {
+                val expectedCost = com.example.model.BoosterCatalog.effectiveChargeCost(
+                    com.example.model.BoosterCatalog.findById(st.effectiveParams.activeBoosterId),
+                    st.effectiveParams
+                )
                 boosterTracker.observe(
                     visual = visualHud,
                     ocrCharge = null,
                     manualLocked = st.hudLocks.boosterLocked,
-                    manualReadyValue = st.effectiveParams.isBoosterReady
+                    manualReadyValue = st.effectiveParams.isBoosterReady,
+                    expectedTargetCost = expectedCost
                 )
             } else null
 
             val nextP1Avail = stabilizedPerksPreview.perk1Available
             val nextP2Avail = stabilizedPerksPreview.perk2Available
             val pipUpdated = pipResult?.stabilized == true && pipResult.acceptedCount != null && !st.hudLocks.movesLocked
-            val boosterFlipped = visualBooster != null && !st.hudLocks.boosterLocked && (
-                visualBooster.boosterReady != st.effectiveParams.isBoosterReady ||
-                    nextP1Avail != st.effectiveParams.perk1Available ||
-                    nextP2Avail != st.effectiveParams.perk2Available
+            val chargeChanged = visualBooster != null && (
+                visualBooster.chargeCurrent != st.effectiveParams.boosterChargeCurrent ||
+                    visualBooster.chargeTarget != st.effectiveParams.boosterChargeTarget ||
+                    visualBooster.isEstimatedFromBar != st.effectiveParams.isBoosterChargeEstimated
                 )
+            val boosterFlipped = visualBooster != null && !st.hudLocks.boosterLocked &&
+                visualBooster.boosterReady != st.effectiveParams.isBoosterReady
 
-            if (pipUpdated || boosterFlipped || nextP1Avail != st.effectiveParams.perk1Available || nextP2Avail != st.effectiveParams.perk2Available) {
+            if (pipUpdated || boosterFlipped || chargeChanged || nextP1Avail != st.effectiveParams.perk1Available || nextP2Avail != st.effectiveParams.perk2Available) {
                 LiveCaptureSessionBus.updateState { cur ->
                     if (!cur.isServiceRunning) return@updateState cur
                     val curStrategy = StrategyProfileResolver.resolve(effectiveMode, cur.effectiveParams)
                     val nextP = cur.effectiveParams.copy(
                         movesRemaining = if (pipUpdated) pipResult.acceptedCount else cur.effectiveParams.movesRemaining,
                         movesSource = if (pipUpdated) MoveSource.PIPS else cur.effectiveParams.movesSource,
-                        isBoosterReady = if (boosterFlipped && !cur.hudLocks.boosterLocked) visualBooster.boosterReady else cur.effectiveParams.isBoosterReady,
+                        isBoosterReady = if (boosterFlipped && !cur.hudLocks.boosterLocked) visualBooster!!.boosterReady else cur.effectiveParams.isBoosterReady,
+                        boosterChargeCurrent = visualBooster?.chargeCurrent ?: cur.effectiveParams.boosterChargeCurrent,
+                        boosterChargeTarget = visualBooster?.chargeTarget ?: cur.effectiveParams.boosterChargeTarget,
+                        isBoosterChargeEstimated = visualBooster?.isEstimatedFromBar ?: cur.effectiveParams.isBoosterChargeEstimated,
                         perk1Available = nextP1Avail,
                         perk2Available = nextP2Avail,
                         boosterTierHint = if (cur.matchLockPhase == MatchLockPhase.HARD_LOCKED) cur.effectiveParams.boosterTierHint else (visualHud.boosterTierHint ?: cur.effectiveParams.boosterTierHint),
@@ -663,6 +715,8 @@ internal class LiveCaptureHudCoordinator(
                         effectiveParams = nextP,
                         loadoutDetection = cur.loadoutDetection?.copy(
                             boosterReady = nextP.isBoosterReady,
+                            boosterChargeCurrent = nextP.boosterChargeCurrent,
+                            boosterChargeTarget = nextP.boosterChargeTarget,
                             perk1Available = nextP.perk1Available,
                             perk2Available = nextP.perk2Available,
                             boosterTierHint = nextP.boosterTierHint
@@ -680,9 +734,9 @@ internal class LiveCaptureHudCoordinator(
         val prevRound = st.effectiveParams.currentRound
         val curRound = curParams.currentRound
         val isScoreRallyCheckpoint = (strategy.effectiveModeId == "score_rally" || strategy.capsScoreAtCheckpoint) &&
-            curParams.targetScore != null && curScore != null && curScore >= curParams.targetScore
+            curParams.targetScore != null && curScore >= curParams.targetScore
         val hasExtraMoveSignal = (freshStateAfterHud.primaryRecommendation?.simulation?.extraMoveCount ?: 0) > 0 &&
-            curScore != null && prevScore != null && curScore > prevScore
+            curScore > prevScore
         val prevValidMovesBeforeGuard = lastKnownValidMoves
         val guardedMovesForReadiness = evaluateZeroMovesGuard(
             moves = curParams.movesRemaining,
@@ -691,7 +745,7 @@ internal class LiveCaptureHudCoordinator(
             unknownRatio = lastUnknownRatio,
             extraMoveSignal = hasExtraMoveSignal,
             checkpointRefillSignal = isScoreRallyCheckpoint,
-            roundChangedSignal = prevRound != null && curRound != null && curRound > prevRound,
+            roundChangedSignal = curRound > prevRound,
             newMatchSignal = false,
             previousRound = prevRound,
             currentRound = curRound,
@@ -716,7 +770,8 @@ internal class LiveCaptureHudCoordinator(
                 currentScore = curParams.currentScore,
                 boosterReady = freshStateAfterHud.loadoutDetection?.boosterReady ?: curParams.isBoosterReady,
                 unknownRatio = lastUnknownRatio,
-                nowMs = nowMs
+                nowMs = nowMs,
+                currentRound = curParams.currentRound
             )
             if (hudLoop.isNewMatchDetected) {
                 onNewMatchDetected()
@@ -725,7 +780,8 @@ internal class LiveCaptureHudCoordinator(
                 if (!cur.isServiceRunning) return@updateState cur
                 cur.copy(
                     effectiveParams = cur.effectiveParams.copy(
-                        boosterActivationsThisTurn = hudLoop.boosterActivationsThisTurn
+                        boosterActivationsThisTurn = hudLoop.boosterActivationsThisTurn,
+                        boosterActivationsThisRound = hudLoop.boosterActivationsThisRound
                     ),
                     matchLockPhase = matchLock.current().phase
                 )
@@ -733,29 +789,30 @@ internal class LiveCaptureHudCoordinator(
         }
 
         val curOppScore = curParams.opponentScore
-        val oppScoreClimbedWhilePlayerFrozen = strategy.isPvpOpponentActive &&
-            !isVeryDark &&
-            curOppScore != null &&
-            lastObservedOppScore != null &&
-            curOppScore > lastObservedOppScore!! &&
-            (lastObservedPlayerScoreForOppCue == null || curScore <= lastObservedPlayerScoreForOppCue!!) &&
-            (lastObservedMovesForOppCue == null || guardedMovesForReadiness == null || guardedMovesForReadiness >= lastObservedMovesForOppCue!!)
-        if (oppScoreClimbedWhilePlayerFrozen) {
-            oppScoreClimbCueUntilMs = nowMs + 3_200L
+        val prevOppScore = lastObservedOppScore
+        val prevPlayerBaseline = lastObservedPlayerScoreForOppCue ?: prevScore
+        val oppScoreDelta = if (curOppScore != null && prevOppScore != null) curOppScore - prevOppScore else 0
+        val playerScoredVsBaseline = curScore > prevScore || curScore > prevPlayerBaseline
+        val playerMovedOrScored = playerScoredVsBaseline ||
+            (prevValidMovesBeforeGuard != null && guardedMovesForReadiness != null && guardedMovesForReadiness < prevValidMovesBeforeGuard)
+        if (playerMovedOrScored) {
+            visualOppTurnStreak = 0
+            visualOppTurnStartedMs = 0L
+            oppScoreClimbCueUntilMs = 0L
+        } else {
+            val oppScoreClimbedWhilePlayerFrozen = strategy.isPvpOpponentActive &&
+                !isVeryDark &&
+                oppScoreDelta in 1..50_000 &&
+                (lastObservedMovesForOppCue == null || guardedMovesForReadiness == null || guardedMovesForReadiness >= lastObservedMovesForOppCue!!)
+            if (oppScoreClimbedWhilePlayerFrozen) {
+                oppScoreClimbCueUntilMs = nowMs + 3_200L
+            }
         }
         if (curOppScore != null) {
             lastObservedOppScore = curOppScore
         }
         lastObservedPlayerScoreForOppCue = curScore
         lastObservedMovesForOppCue = guardedMovesForReadiness
-
-        val playerMovedOrScored = (curScore > prevScore) ||
-            (prevValidMovesBeforeGuard != null && guardedMovesForReadiness != null && guardedMovesForReadiness < prevValidMovesBeforeGuard)
-        if (playerMovedOrScored) {
-            visualOppTurnStreak = 0
-            visualOppTurnStartedMs = 0L
-            oppScoreClimbCueUntilMs = 0L
-        }
 
         val isOpponentTurnNow = updateOpponentTurnState(
             isVeryDark = isVeryDark,
@@ -900,5 +957,9 @@ internal class LiveCaptureHudCoordinator(
         private const val ZERO_MOVE_CONFIRM_FRAMES = 3
         private const val UPWARD_JUMP_CONFIRM_FRAMES = 3
         private const val OPPONENT_VISUAL_TIMEOUT_MS = 40_000L
+        private val GAME_BANNER_KEYWORDS = listOf(
+            "match", "solo", "pvp", "rally", "heist", "rumble", "clash",
+            "rush", "party", "studio", "lava", "knockout", "feud", "hatch", "arcade"
+        )
     }
 }

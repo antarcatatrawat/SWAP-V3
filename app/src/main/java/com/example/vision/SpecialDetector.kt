@@ -15,32 +15,42 @@ data class SpecialDetection(
 
 object SpecialDetector {
 
+    private val templateClassifier = TemplateEdgeTileClassifier()
+    private val ensembleClassifier = EnsembleTileClassifier(
+        primary = templateClassifier,
+        secondary = StructuralShapeTileChecker()
+    )
+
     @Volatile
-    private var activeClassifier: TileClassifier = TemplateEdgeTileClassifier()
+    private var customClassifier: TileClassifier? = null
+
+    @Volatile
+    private var activeClassifier: TileClassifier = templateClassifier
 
     fun setClassifier(classifier: TileClassifier) {
+        customClassifier = classifier
         activeClassifier = classifier
     }
 
     fun setNeuralBackend(backend: Int8TileModelBackend, useEnsembleCrossCheck: Boolean = true) {
         val neural = Int8TileClassifierPlugin(backend = backend)
-        activeClassifier = if (useEnsembleCrossCheck) {
+        val resolved = if (useEnsembleCrossCheck) {
             EnsembleTileClassifier(primary = neural, secondary = StructuralShapeTileChecker())
         } else {
             neural
         }
+        customClassifier = resolved
+        activeClassifier = resolved
     }
 
     fun enableEnsembleCrossCheck(enabled: Boolean = true) {
-        activeClassifier = if (enabled) {
-            EnsembleTileClassifier(primary = TemplateEdgeTileClassifier(), secondary = StructuralShapeTileChecker())
-        } else {
-            TemplateEdgeTileClassifier()
-        }
+        customClassifier = null
+        activeClassifier = if (enabled) ensembleClassifier else templateClassifier
     }
 
     fun resetToDefaultClassifier() {
-        activeClassifier = TemplateEdgeTileClassifier()
+        customClassifier = null
+        activeClassifier = templateClassifier
     }
 
     fun activeClassifierName(): String = activeClassifier.name
@@ -57,7 +67,8 @@ object SpecialDetector {
         detectMushrooms: Boolean,
         excludeRects: List<NormalizedRoi> = emptyList(),
         enableFrozenFeudDetection: Boolean = false,
-        isColorBlindAssist: Boolean = false
+        isColorBlindAssist: Boolean = false,
+        enableCrossCheckOverride: Boolean? = null
     ): SpecialDetection = detectTile(
         argbPixels = argbPixels,
         imageWidth = imageWidth,
@@ -70,7 +81,8 @@ object SpecialDetector {
         detectMushrooms = detectMushrooms,
         excludeBounds = toExcludeBounds(excludeRects, imageWidth, imageHeight),
         enableFrozenFeudDetection = enableFrozenFeudDetection,
-        isColorBlindAssist = isColorBlindAssist
+        isColorBlindAssist = isColorBlindAssist,
+        enableCrossCheckOverride = enableCrossCheckOverride
     ).special
 
     fun detectTile(
@@ -85,9 +97,15 @@ object SpecialDetector {
         detectMushrooms: Boolean,
         excludeBounds: IntArray = IntArray(0),
         enableFrozenFeudDetection: Boolean = false,
-        isColorBlindAssist: Boolean = false
+        isColorBlindAssist: Boolean = false,
+        enableCrossCheckOverride: Boolean? = null
     ): TileClassificationResult {
-        return activeClassifier.classifyTile(
+        val classifier = customClassifier ?: when (enableCrossCheckOverride) {
+            true -> ensembleClassifier
+            false -> templateClassifier
+            null -> activeClassifier
+        }
+        return classifier.classifyTile(
             TileCropInput(
                 argbPixels = argbPixels,
                 imageWidth = imageWidth,

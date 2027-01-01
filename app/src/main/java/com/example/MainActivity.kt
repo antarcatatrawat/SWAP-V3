@@ -57,7 +57,9 @@ class MainActivity : ComponentActivity() {
                 return@registerForActivityResult
             }
             val st = viewModel.uiState.value
-            LiveCaptureSessionBus.lockWizardBaseline(st.mode, st.params)
+            if (st.setupWizard.canStartOverlay || st.setupWizard.modeConfirmed) {
+                LiveCaptureSessionBus.lockWizardBaseline(st.mode, st.params)
+            }
             LiveCaptureSessionBus.stageOneTimeConsent(result.resultCode, data)
             val svcIntent = Intent(this, LiveCaptureService::class.java)
             ContextCompat.startForegroundService(this, svcIntent)

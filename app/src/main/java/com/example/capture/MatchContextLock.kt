@@ -61,6 +61,8 @@ class MatchContextLockController(
     private var state = MatchLockSnapshot()
     private var hasLobbySnapshot = false
     private var boardSeenInCurrentMatch = false
+    private var manualModePinned = false
+    private var manualLoadoutPinned = false
 
     fun current(): MatchLockSnapshot = state
 
@@ -72,6 +74,7 @@ class MatchContextLockController(
         initialPerk1Id: String? = null,
         initialPerk2Id: String? = null,
         isPinned: Boolean = false,
+        isLoadoutPinned: Boolean = false,
         nowMs: Long = 0L
     ) {
         val entry = initialOfficialModeId?.let { OfficialModeCatalog.findById(it) }
@@ -79,10 +82,13 @@ class MatchContextLockController(
         val m = initialMode ?: entry?.baseEngineMode
         val id = entry?.id ?: initialOfficialModeId
         val name = entry?.displayName ?: m?.displayName
+        manualModePinned = isPinned && (m != null || id != null)
+        manualLoadoutPinned = isLoadoutPinned
+        val lockPhase = if (manualModePinned || manualLoadoutPinned) MatchLockPhase.HARD_LOCKED else MatchLockPhase.UNLOCKED
         state = MatchLockSnapshot(
-            phase = if (isPinned && (m != null || id != null)) MatchLockPhase.HARD_LOCKED else MatchLockPhase.UNLOCKED,
-            lockTimestampMs = if (isPinned && nowMs > 0L) nowMs else 0L,
-            lockedMode = m,
+            phase = lockPhase,
+            lockTimestampMs = if (lockPhase == MatchLockPhase.HARD_LOCKED && nowMs > 0L) nowMs else 0L,
+            lockedMode = if (manualModePinned) m else m,
             lockedOfficialModeId = id,
             lockedModeDisplayName = name,
             lockedModifiers = initialModifiers,
@@ -90,11 +96,50 @@ class MatchContextLockController(
             lockedPerk1Id = initialPerk1Id,
             lockedPerk2Id = initialPerk2Id
         )
-        hasLobbySnapshot = isPinned
+        hasLobbySnapshot = manualModePinned
         boardSeenInCurrentMatch = false
     }
 
+    fun syncManualPin(
+        mode: GameMode?,
+        officialModeId: String?,
+        modifiers: Set<ModifierId>,
+        boosterId: String?,
+        perk1Id: String?,
+        perk2Id: String?,
+        pinMode: Boolean,
+        pinLoadout: Boolean,
+        nowMs: Long = 0L
+    ): MatchLockSnapshot {
+        manualModePinned = pinMode
+        manualLoadoutPinned = pinLoadout
+        val entry = officialModeId?.let { OfficialModeCatalog.findById(it) }
+            ?: mode?.let { OfficialModeCatalog.defaultEntryFor(it) }
+        val resolvedMode = mode ?: entry?.baseEngineMode
+        val resolvedId = entry?.id ?: officialModeId
+        val resolvedName = entry?.displayName ?: resolvedMode?.displayName
+        val nextPhase = when {
+            pinMode || pinLoadout -> MatchLockPhase.HARD_LOCKED
+            else -> MatchLockPhase.UNLOCKED
+        }
+        state = state.copy(
+            phase = nextPhase,
+            lockTimestampMs = if (nextPhase == MatchLockPhase.HARD_LOCKED && nowMs > 0L) nowMs else 0L,
+            lockedMode = if (pinMode) resolvedMode else null,
+            lockedOfficialModeId = if (pinMode) resolvedId else null,
+            lockedModeDisplayName = if (pinMode) resolvedName else null,
+            lockedModifiers = if (pinMode) modifiers else emptySet(),
+            lockedBoosterId = if (pinLoadout) boosterId else null,
+            lockedPerk1Id = if (pinLoadout) perk1Id else null,
+            lockedPerk2Id = if (pinLoadout) perk2Id else null
+        )
+        if (pinMode) hasLobbySnapshot = true
+        return state
+    }
+
     fun unlockForRescan(): MatchLockSnapshot {
+        manualModePinned = false
+        manualLoadoutPinned = false
         state = MatchLockSnapshot()
         hasLobbySnapshot = false
         boardSeenInCurrentMatch = false
@@ -102,6 +147,22 @@ class MatchContextLockController(
     }
 
     fun onLobbyEntered(): MatchLockSnapshot {
+        if (manualModePinned || manualLoadoutPinned) {
+            boardSeenInCurrentMatch = false
+            state = state.copy(
+                phase = MatchLockPhase.HARD_LOCKED,
+                lockedMode = if (manualModePinned) state.lockedMode else null,
+                lockedOfficialModeId = if (manualModePinned) state.lockedOfficialModeId else null,
+                lockedModeDisplayName = if (manualModePinned) state.lockedModeDisplayName else null,
+                lockedModifiers = if (manualModePinned) state.lockedModifiers else emptySet(),
+                lockedBoosterId = if (manualLoadoutPinned) state.lockedBoosterId else null,
+                lockedPerk1Id = if (manualLoadoutPinned) state.lockedPerk1Id else null,
+                lockedPerk2Id = if (manualLoadoutPinned) state.lockedPerk2Id else null,
+                maxObservedDistinctColorsInMatch = 0
+            )
+            hasLobbySnapshot = manualModePinned
+            return state
+        }
         // Only unlock previous match lock once a board was previously played, or if nothing locked yet
         if (boardSeenInCurrentMatch || state.phase == MatchLockPhase.HARD_LOCKED) {
             state = MatchLockSnapshot()
@@ -112,6 +173,22 @@ class MatchContextLockController(
     }
 
     fun onNewMatchReset(): MatchLockSnapshot {
+        if (manualModePinned || manualLoadoutPinned) {
+            boardSeenInCurrentMatch = false
+            state = state.copy(
+                phase = MatchLockPhase.HARD_LOCKED,
+                lockedMode = if (manualModePinned) state.lockedMode else null,
+                lockedOfficialModeId = if (manualModePinned) state.lockedOfficialModeId else null,
+                lockedModeDisplayName = if (manualModePinned) state.lockedModeDisplayName else null,
+                lockedModifiers = if (manualModePinned) state.lockedModifiers else emptySet(),
+                lockedBoosterId = if (manualLoadoutPinned) state.lockedBoosterId else null,
+                lockedPerk1Id = if (manualLoadoutPinned) state.lockedPerk1Id else null,
+                lockedPerk2Id = if (manualLoadoutPinned) state.lockedPerk2Id else null,
+                maxObservedDistinctColorsInMatch = 0
+            )
+            hasLobbySnapshot = manualModePinned
+            return state
+        }
         state = MatchLockSnapshot()
         hasLobbySnapshot = false
         boardSeenInCurrentMatch = false
@@ -135,21 +212,30 @@ class MatchContextLockController(
 
         if (isLobbyScreen && !isBoardVisible) {
             if (boardSeenInCurrentMatch) {
-                // Returned to lobby after active gameplay -> unlock for upcoming match
+                // Returned to lobby after active gameplay -> unlock auto state while keeping manual pins
                 onLobbyEntered()
             } else {
                 hasLobbySnapshot = true
             }
-            val nextMode = rawModeClass.takeIf {
-                it.status == ModeConfidenceStatus.CONFIDENT || it.isManuallyPinned
+            val nextMode = if (manualModePinned) {
+                null
+            } else {
+                rawModeClass.takeIf {
+                    it.status == ModeConfidenceStatus.CONFIDENT || it.isManuallyPinned
+                }
             }
-            val bId = rawLoadout.booster.item?.id ?: state.lockedBoosterId
-            val p1Id = rawLoadout.perk1.item?.id ?: state.lockedPerk1Id
-            val p2Id = rawLoadout.perk2.item?.id?.takeIf { it != p1Id } ?: state.lockedPerk2Id?.takeIf { it != p1Id }
+            val bId = if (manualLoadoutPinned) state.lockedBoosterId else (rawLoadout.booster.item?.id ?: state.lockedBoosterId)
+            val p1Id = if (manualLoadoutPinned) state.lockedPerk1Id else (rawLoadout.perk1.item?.id ?: state.lockedPerk1Id)
+            val p2Id = if (manualLoadoutPinned) {
+                state.lockedPerk2Id
+            } else {
+                rawLoadout.perk2.item?.id?.takeIf { it != p1Id } ?: state.lockedPerk2Id?.takeIf { it != p1Id }
+            }
 
-            val modeChanged = nextMode != null &&
+            val modeChanged = !manualModePinned && nextMode != null &&
                 (nextMode.officialModeId != state.lockedOfficialModeId || nextMode.mode != state.lockedMode)
-            val loadoutChanged = bId != state.lockedBoosterId || p1Id != state.lockedPerk1Id || p2Id != state.lockedPerk2Id
+            val loadoutChanged = !manualLoadoutPinned &&
+                (bId != state.lockedBoosterId || p1Id != state.lockedPerk1Id || p2Id != state.lockedPerk2Id)
 
             if (nextMode != null) {
                 state = state.copy(
@@ -168,10 +254,20 @@ class MatchContextLockController(
                     lockedPerk2Id = p2Id
                 )
             }
+            val effModeClass = if (manualModePinned) {
+                buildLockedModeClassification(rawModeClass)
+            } else {
+                rawModeClass.copy(autoSwitched = modeChanged)
+            }
+            val effLoadout = if (manualLoadoutPinned) {
+                buildLockedLoadout(rawLoadout)
+            } else {
+                rawLoadout.copy(autoUpdated = loadoutChanged)
+            }
             return MatchLockStepResult(
                 snapshot = state,
-                effectiveModeClass = rawModeClass.copy(autoSwitched = modeChanged),
-                effectiveLoadout = rawLoadout.copy(autoUpdated = loadoutChanged),
+                effectiveModeClass = effModeClass,
+                effectiveLoadout = effLoadout,
                 didApplyModeChange = modeChanged,
                 didApplyLoadoutChange = loadoutChanged
             )
@@ -255,16 +351,18 @@ class MatchContextLockController(
                     if (state.maxObservedDistinctColorsInMatch >= 6) mods - ModifierId.FIVE_COLORS else mods
                 }
 
-                // Monotonic slot-fill only for Booster & Perks (never overwrite already locked slot)
-                val nextB = state.lockedBoosterId ?: rawLoadout.booster.item?.id
-                val nextP1 = state.lockedPerk1Id ?: rawLoadout.perk1.item?.id
+                // Monotonic slot-fill only for Booster & Perks (never overwrite already locked slot or manual pin)
+                val nextB = if (manualLoadoutPinned) state.lockedBoosterId else (state.lockedBoosterId ?: rawLoadout.booster.item?.id)
+                val nextP1 = if (manualLoadoutPinned) state.lockedPerk1Id else (state.lockedPerk1Id ?: rawLoadout.perk1.item?.id)
                 val candidateP2 = rawLoadout.perk2.item?.id?.takeIf { it != nextP1 }
                     ?: rawLoadout.perk1.item?.id?.takeIf { nextP1 != null && it != nextP1 }
-                val nextP2 = state.lockedPerk2Id ?: candidateP2
+                val nextP2 = if (manualLoadoutPinned) state.lockedPerk2Id else (state.lockedPerk2Id ?: candidateP2)
 
-                val loadoutChanged = nextB != state.lockedBoosterId ||
-                    nextP1 != state.lockedPerk1Id ||
-                    nextP2 != state.lockedPerk2Id
+                val loadoutChanged = !manualLoadoutPinned && (
+                    nextB != state.lockedBoosterId ||
+                        nextP1 != state.lockedPerk1Id ||
+                        nextP2 != state.lockedPerk2Id
+                    )
 
                 // Seal into HARD_LOCKED only when mode is confident or pinned (never seal PERKIRAAN or UNKNOWN):
                 // 1. Lobby already locked confident mode and board is visible, OR

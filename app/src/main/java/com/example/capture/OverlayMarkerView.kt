@@ -104,6 +104,7 @@ class OverlayMarkerView(context: Context) : View(context) {
     private val drawnPills = ArrayList<NormalizedRoi>(6)
     private var lastPushedExcludes: List<NormalizedRoi> = emptyList()
     private var markerBoardAlpha: Float = 0.68f
+    private var cachedUncertainCount: Int = 0
 
     private val density = resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
@@ -184,6 +185,10 @@ class OverlayMarkerView(context: Context) : View(context) {
         state = newState
         config = newConfig
         markerBoardAlpha = nextBoardAlpha
+        cachedUncertainCount = LiveCaptureSessionBus.uncertainCellsOf(
+            newState.lastCapturedBoard,
+            newState.lastAnalysisDetails
+        ).size
         alpha = 1.0f
         if (!sameVisualState) {
             invalidate()
@@ -228,6 +233,57 @@ class OverlayMarkerView(context: Context) : View(context) {
             bottom = ((pillRect.bottom + offY) / fullH + pad).coerceIn(0.01f, 1f)
         )
         if (roi.isValidExclude()) drawnPills.add(roi)
+    }
+
+    private fun collidesAnyDrawnPill(
+        candidate: RectF,
+        offX: Float,
+        offY: Float,
+        fullW: Float,
+        fullH: Float
+    ): Boolean {
+        val padX = dp(3f)
+        val padY = dp(2f)
+        for (prev in drawnPills) {
+            val pL = prev.left * fullW - offX
+            val pT = prev.top * fullH - offY
+            val pR = prev.right * fullW - offX
+            val pB = prev.bottom * fullH - offY
+            if (candidate.left < pR + padX && candidate.right > pL - padX &&
+                candidate.top < pB + padY && candidate.bottom > pT - padY
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Resolves a baseline Y outside the board ROI (`< roiT` or `> roiB`) that does not collide
+     * with any already-placed rim pill. Clamps cleanly inside `[dp(14f), viewH - dp(8f)]`.
+     */
+    private fun resolveNonOverlappingPillY(
+        cx: Float,
+        halfW: Float,
+        topPad: Float,
+        botPad: Float,
+        candidateBaselines: FloatArray,
+        offX: Float,
+        offY: Float,
+        fullW: Float,
+        fullH: Float,
+        viewH: Float
+    ): Float {
+        val minY = dp(14f)
+        val maxY = (viewH - dp(8f)).coerceAtLeast(minY)
+        for (rawY in candidateBaselines) {
+            val y = rawY.coerceIn(minY, maxY)
+            rectF.set(cx - halfW, y - topPad, cx + halfW, y + botPad)
+            if (!collidesAnyDrawnPill(rectF, offX, offY, fullW, fullH)) {
+                return y
+            }
+        }
+        return candidateBaselines.last().coerceIn(minY, maxY)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -347,11 +403,12 @@ class OverlayMarkerView(context: Context) : View(context) {
             drawPerkTargetCells(canvas, roiL, roiT, cellW, cellH, perkTargets)
         }
 
-        // Draw subtle corner warning indicators on low-confidence/unknown cells (skipping primary swap pair)
+        // Draw subtle corner warning indicators on low-confidence/unknown/disagreed/physics-flagged cells (skipping primary swap pair)
         val best = state.primaryRecommendation
         val primaryCoords = if (best != null) setOf(best.swap.a, best.swap.b) else emptySet()
-        if (state.lastAnalysisDetails.isNotEmpty()) {
-            drawUncertainCells(canvas, roiL, roiT, cellW, cellH, state.lastAnalysisDetails, primaryCoords)
+        val physicsFlaggedSet = state.physicsAuditStats.flaggedCoords.toSet()
+        if (state.lastAnalysisDetails.isNotEmpty() || physicsFlaggedSet.isNotEmpty()) {
+            drawUncertainCells(canvas, roiL, roiT, cellW, cellH, state.lastAnalysisDetails, primaryCoords, physicsFlaggedSet)
         }
 
         if (best != null) {
@@ -391,23 +448,30 @@ class OverlayMarkerView(context: Context) : View(context) {
             val uy = dy / dist
             val mx = (ax + bx) * 0.5f
             val my = (ay + by) * 0.5f
-            val spanHalf = min(cellW, cellH) * 0.085f
+            val spanHalf = min(cellW, cellH) * 0.125f
 
             if (best.isSpecialCombo) {
-                // Compact double-stroke diamond straddling the shared border edge
-                drawDiamond(canvas, mx, my, min(cellW, cellH) * 0.14f, accentColor)
+                // High-contrast double-stroke diamond straddling the shared border edge
+                drawDiamond(canvas, mx, my, min(cellW, cellH) * 0.18f, accentColor)
+                fillPaint.color = withBoardAlpha(COLOR_TEXT_LIGHT)
+                canvas.drawCircle(mx, my, min(cellW, cellH) * 0.048f, fillPaint)
             } else {
                 val tailX = mx - ux * spanHalf
                 val tailY = my - uy * spanHalf
                 val tipX = mx + ux * spanHalf
                 val tipY = my + uy * spanHalf
-                darkStroke.strokeWidth = dp(4.5f)
+                val shaftEndX = mx + ux * (spanHalf * 0.25f)
+                val shaftEndY = my + uy * (spanHalf * 0.25f)
+                darkStroke.strokeWidth = dp(6.0f)
                 darkStroke.color = withBoardAlpha(COLOR_BG_DARK)
-                innerStroke.strokeWidth = dp(2.2f)
+                innerStroke.strokeWidth = dp(3.0f)
                 innerStroke.color = withBoardAlpha(accentColor)
-                canvas.drawLine(tailX, tailY, mx + ux * (spanHalf * 0.2f), my + uy * (spanHalf * 0.2f), darkStroke)
-                canvas.drawLine(tailX, tailY, mx + ux * (spanHalf * 0.2f), my + uy * (spanHalf * 0.2f), innerStroke)
-                drawArrowHead(canvas, tailX, tailY, tipX, tipY, min(cellW, cellH) * 0.16f, accentColor)
+                canvas.drawLine(tailX, tailY, shaftEndX, shaftEndY, darkStroke)
+                canvas.drawLine(tailX, tailY, shaftEndX, shaftEndY, innerStroke)
+                innerStroke.strokeWidth = dp(1.2f)
+                innerStroke.color = withBoardAlpha(COLOR_TEXT_LIGHT)
+                canvas.drawLine(tailX, tailY, shaftEndX, shaftEndY, innerStroke)
+                drawArrowHead(canvas, tailX, tailY, tipX, tipY, min(cellW, cellH) * 0.20f, accentColor)
             }
 
             // Compact "L:7 [Titik]" pill anchored cleanly along top-left edge outside board ROI
@@ -437,9 +501,23 @@ class OverlayMarkerView(context: Context) : View(context) {
             recordPillExclude(rectF, offX, offY, fullW, fullH)
             val movePillRight = rectF.right
 
-            // Badge (LAST! / 0 netto / Combo / 2-Ply / PvP) placed outside board ROI on top-right rim
+            // Badge (★ KOMBO / LAST! / 0 netto / 2-Ply / PvP) placed outside board ROI on top-right rim
+            val specialHint = when {
+                best.isSpecialCombo -> "★ "
+                best.badgeTag.contains("Bom", ignoreCase = true) -> "● "
+                best.badgeTag.contains("Panah", ignoreCase = true) ||
+                    best.badgeTag.contains("Arrow", ignoreCase = true) -> "⇄ "
+                best.badgeTag.contains("Petir", ignoreCase = true) ||
+                    best.badgeTag.contains("Lightning", ignoreCase = true) -> "⚡ "
+                else -> ""
+            }
             val combinedBadge = buildString {
-                if (best.badgeTag.isNotEmpty()) append(best.badgeTag)
+                if (best.badgeTag.isNotEmpty()) {
+                    append(specialHint)
+                    append(best.badgeTag)
+                } else if (best.isSpecialCombo) {
+                    append("★ KOMBO")
+                }
                 val tag = best.engineTags.firstOrNull { it == "2-Ply" || it == "PvP" }
                 if (tag != null) {
                     if (isNotEmpty()) append(" • ")
@@ -447,9 +525,10 @@ class OverlayMarkerView(context: Context) : View(context) {
                 }
             }
             if (combinedBadge.isNotEmpty()) {
-                textPaint.textSize = sp(10.5f)
+                val emphasizeBadge = best.isSpecialCombo || moveZone == MoveZone.LAST
+                textPaint.textSize = sp(if (emphasizeBadge) 11f else 10.5f)
                 val tw = textPaint.measureText(combinedBadge)
-                val halfW = tw / 2f + dp(6f)
+                val halfW = tw / 2f + dp(if (emphasizeBadge) 7.5f else 6f)
                 val padTop = dp(12f)
                 val padBot = dp(4.5f)
                 val minRightX = movePillRight + dp(6f) + halfW
@@ -459,29 +538,118 @@ class OverlayMarkerView(context: Context) : View(context) {
                 } else {
                     ((roiL + roiR) * 0.5f).coerceIn(halfW + dp(4f), (viewW - halfW - dp(4f)).coerceAtLeast(halfW + dp(4f)))
                 }
-                val badgeY = if (preferredRightX >= minRightX) {
-                    pCy
+                val badgeCandidates = if (preferredRightX >= minRightX) {
+                    floatArrayOf(pCy, roiT - dp(25f), roiT - dp(43f), roiB + dp(33f))
                 } else if (roiT >= dp(36f)) {
-                    (roiT - dp(24f)).coerceIn(dp(14f), (roiT - dp(20f)).coerceAtLeast(dp(14f)))
+                    floatArrayOf(roiT - dp(25f), roiT - dp(43f), roiT - dp(61f), roiB + dp(33f))
                 } else {
-                    (roiB + dp(32f)).coerceIn(roiB + dp(20f), (viewH - dp(8f)).coerceAtLeast(roiB + dp(20f)))
+                    floatArrayOf(roiB + dp(33f), roiB + dp(51f), roiB + dp(69f))
                 }
+                val badgeY = resolveNonOverlappingPillY(
+                    cx = badgeX,
+                    halfW = halfW,
+                    topPad = padTop,
+                    botPad = padBot,
+                    candidateBaselines = badgeCandidates,
+                    offX = offX,
+                    offY = offY,
+                    fullW = fullW,
+                    fullH = fullH,
+                    viewH = viewH
+                )
                 rectF.set(badgeX - halfW, badgeY - padTop, badgeX + halfW, badgeY + padBot)
+                val oldBorderW = pillBorderPaint.strokeWidth
+                if (emphasizeBadge) {
+                    pillBorderPaint.color = withPillAlpha(COLOR_BG_DARK)
+                    pillBorderPaint.strokeWidth = dp(4.0f)
+                    canvas.drawRoundRect(rectF, dp(6.5f), dp(6.5f), pillBorderPaint)
+                    pillBorderPaint.strokeWidth = dp(2.2f)
+                }
                 pillBorderPaint.color = withPillAlpha(accentColor)
-                canvas.drawRoundRect(rectF, dp(6f), dp(6f), pillBgPaint)
-                canvas.drawRoundRect(rectF, dp(6f), dp(6f), pillBorderPaint)
+                canvas.drawRoundRect(rectF, dp(6.5f), dp(6.5f), pillBgPaint)
+                canvas.drawRoundRect(rectF, dp(6.5f), dp(6.5f), pillBorderPaint)
+                pillBorderPaint.strokeWidth = oldBorderW
+                val oldBadgeTextColor = textPaint.color
+                if (emphasizeBadge) textPaint.color = withPillAlpha(accentColor)
                 canvas.drawText(combinedBadge, badgeX - tw / 2f, badgeY, textPaint)
+                textPaint.color = oldBadgeTextColor
                 recordPillExclude(rectF, offX, offY, fullW, fullH)
             }
+            // EV & confidence pill anchored on outer edge below/above swap pill (never covering tile centers)
+            val evRounded = kotlin.math.round(best.pointsEv ?: best.simulation.directPoints.toDouble()).toInt()
+            val pairConfPct = computePairConfidencePercent(best.swap.a, best.swap.b, state.lastAnalysisDetails)
+            val evConfText = buildString {
+                if (best.uncertainInputCells > 0) append("~") else append("+")
+                append(evRounded)
+                append(" EV • ")
+                if (pairConfPct != null) {
+                    append(pairConfPct).append("%")
+                } else {
+                    append("?")
+                }
+            }
+            textPaint.textSize = sp(10.0f)
+            val evTw = textPaint.measureText(evConfText)
+            val evHalfW = evTw / 2f + dp(6.5f)
+            val evAccent = when {
+                best.uncertainInputCells > 0 || (pairConfPct != null && pairConfPct < 75) -> COLOR_ORANGE
+                best.isSpecialCombo -> COLOR_AMBER
+                else -> COLOR_EMERALD
+            }
+            val evAnchorX = ((roiL + roiR) * 0.5f)
+                .coerceIn(evHalfW + dp(4f), (viewW - evHalfW - dp(4f)).coerceAtLeast(evHalfW + dp(4f)))
+            val evCandidates = if (roiT >= dp(40f)) {
+                floatArrayOf(roiT - dp(26f), roiT - dp(44f), roiB + dp(34f), roiB + dp(52f))
+            } else {
+                floatArrayOf(roiB + dp(34f), roiB + dp(52f), roiB + dp(70f))
+            }
+            val finalEvY = resolveNonOverlappingPillY(
+                cx = evAnchorX,
+                halfW = evHalfW,
+                topPad = dp(11f),
+                botPad = dp(4f),
+                candidateBaselines = evCandidates,
+                offX = offX,
+                offY = offY,
+                fullW = fullW,
+                fullH = fullH,
+                viewH = viewH
+            )
+            rectF.set(evAnchorX - evHalfW, finalEvY - dp(11f), evAnchorX + evHalfW, finalEvY + dp(4f))
+            pillBgPaint.color = withPillAlpha(COLOR_PILL_BG)
+            pillBorderPaint.color = withPillAlpha(evAccent)
+            canvas.drawRoundRect(rectF, dp(6.5f), dp(6.5f), pillBgPaint)
+            canvas.drawRoundRect(rectF, dp(6.5f), dp(6.5f), pillBorderPaint)
+            val oldEvColor = textPaint.color
+            textPaint.color = withPillAlpha(evAccent)
+            canvas.drawText(evConfText, evAnchorX - evTw / 2f, finalEvY, textPaint)
+            textPaint.color = oldEvColor
+            recordPillExclude(rectF, offX, offY, fullW, fullH)
         }
+
+        // Compact live session mini-HUD strip anchored cleanly at the top edge outside the ROI
+        drawMiniSessionHud(
+            canvas = canvas,
+            viewW = viewW,
+            viewH = viewH,
+            fullW = fullW,
+            fullH = fullH,
+            offX = offX,
+            offY = offY,
+            roiL = roiL,
+            roiT = roiT,
+            roiR = roiR,
+            roiB = roiB
+        )
 
         // Bottom-edge Booster & Perk action pill (below ROI, pointing toward bottom tray)
         if (timingAdvice != null || perkAdvice != null) {
+            val isActivateNow = timingAdvice?.actionKind == BoosterActionKind.ACTIVATE_NOW
             val isUrgentPerk = perkAdvice != null &&
                 (perkAdvice.useBeforePrimarySwap || deadEval != null) &&
-                timingAdvice?.actionKind != BoosterActionKind.ACTIVATE_NOW
+                !isActivateNow
             val pillColor = when {
-                timingAdvice?.actionKind == BoosterActionKind.ACTIVATE_NOW -> COLOR_EMERALD
+                isActivateNow -> COLOR_EMERALD
                 isUrgentPerk || timingAdvice?.actionKind == BoosterActionKind.HOLD_AFTER_MOVE -> COLOR_VIOLET
                 timingAdvice?.actionKind == BoosterActionKind.HOLD_TIMER_OR_CAP ||
                     timingAdvice?.actionKind == BoosterActionKind.LOCKED_OUT -> COLOR_ORANGE
@@ -489,24 +657,45 @@ class OverlayMarkerView(context: Context) : View(context) {
             }
             val perkBadge = perkAdvice?.shortBadge.orEmpty()
             val bottomPillText = when {
-                timingAdvice?.actionKind == BoosterActionKind.ACTIVATE_NOW ->
-                    "▼ ${timingAdvice.pillLabel}" + (perkAdvice?.let { " • ${it.shortBadge}" } ?: "")
+                isActivateNow ->
+                    "⚡ AKTIFKAN: ${timingAdvice.pillLabel}" + (perkAdvice?.let { " • ${it.shortBadge}" } ?: "")
                 isUrgentPerk ->
-                    "★ $perkBadge" + (timingAdvice?.chargeProgressText?.let { " • $it" } ?: "")
+                    "★ PERK: $perkBadge" + (timingAdvice?.chargeProgressText?.let { " • $it" } ?: "")
                 timingAdvice != null ->
                     timingAdvice.pillLabel + (perkAdvice?.let { " • ${it.shortBadge}" } ?: "")
                 else -> "★ $perkBadge"
             }
-            textPaint.textSize = sp(10.5f)
+            val emphasizedBottom = isActivateNow || isUrgentPerk
+            textPaint.textSize = sp(if (emphasizedBottom) 11f else 10.5f)
             val bTw = textPaint.measureText(bottomPillText)
-            val bHalfW = bTw / 2f + dp(7f)
+            val bHalfW = bTw / 2f + dp(if (emphasizedBottom) 9f else 7f)
             val bCx = ((roiL + roiR) * 0.5f).coerceIn(bHalfW + dp(4f), (viewW - bHalfW - dp(4f)).coerceAtLeast(bHalfW + dp(4f)))
-            val bCy = (roiB + dp(15f)).coerceIn(dp(18f), (viewH - dp(8f)).coerceAtLeast(dp(18f)))
-            rectF.set(bCx - bHalfW, bCy - dp(11.5f), bCx + bHalfW, bCy + dp(4.5f))
+            val bCandidates = floatArrayOf(roiB + dp(16f), roiB + dp(34f), roiB + dp(52f), roiB + dp(70f))
+            val bCy = resolveNonOverlappingPillY(
+                cx = bCx,
+                halfW = bHalfW,
+                topPad = dp(12f),
+                botPad = dp(5f),
+                candidateBaselines = bCandidates,
+                offX = offX,
+                offY = offY,
+                fullW = fullW,
+                fullH = fullH,
+                viewH = viewH
+            )
+            rectF.set(bCx - bHalfW, bCy - dp(12f), bCx + bHalfW, bCy + dp(5f))
             pillBgPaint.color = withPillAlpha(COLOR_PILL_BG)
+            val oldBorderW = pillBorderPaint.strokeWidth
+            if (emphasizedBottom) {
+                pillBorderPaint.color = withPillAlpha(COLOR_BG_DARK)
+                pillBorderPaint.strokeWidth = dp(4.0f)
+                canvas.drawRoundRect(rectF, dp(7.5f), dp(7.5f), pillBorderPaint)
+                pillBorderPaint.strokeWidth = dp(2.2f)
+            }
             pillBorderPaint.color = withPillAlpha(pillColor)
-            canvas.drawRoundRect(rectF, dp(7f), dp(7f), pillBgPaint)
-            canvas.drawRoundRect(rectF, dp(7f), dp(7f), pillBorderPaint)
+            canvas.drawRoundRect(rectF, dp(7.5f), dp(7.5f), pillBgPaint)
+            canvas.drawRoundRect(rectF, dp(7.5f), dp(7.5f), pillBorderPaint)
+            pillBorderPaint.strokeWidth = oldBorderW
             val oldTextColor = textPaint.color
             textPaint.color = withPillAlpha(pillColor)
             canvas.drawText(bottomPillText, bCx - bTw / 2f, bCy, textPaint)
@@ -515,6 +704,97 @@ class OverlayMarkerView(context: Context) : View(context) {
         }
 
         pushExcludeRects(drawnPills)
+    }
+
+    private fun computePairConfidencePercent(
+        a: CellCoord,
+        b: CellCoord,
+        details: List<SampledCellInfo>
+    ): Int? {
+        if (details.isEmpty()) return null
+        val confA = details.firstOrNull { it.coord == a }?.confidence
+        val confB = details.firstOrNull { it.coord == b }?.confidence
+        val vals = listOfNotNull(confA, confB)
+        if (vals.isEmpty()) return null
+        return (vals.average() * 100.0).toInt().coerceIn(0, 100)
+    }
+
+    private fun drawMiniSessionHud(
+        canvas: Canvas,
+        viewW: Float,
+        viewH: Float,
+        fullW: Float,
+        fullH: Float,
+        offX: Float,
+        offY: Float,
+        roiL: Float,
+        roiT: Float,
+        roiR: Float,
+        roiB: Float
+    ) {
+        val modeShort = (state.modeClassification?.displayName ?: config.mode.shortBadge)
+            .split(" ")
+            .firstOrNull()
+            ?.take(8)
+            ?: "Mode"
+        val turnPart = when (val mv = state.effectiveParams.movesRemaining) {
+            null -> "Aktif"
+            else -> "L:$mv"
+        }
+        val presetShort = state.engineTelemetry?.presetLabel?.take(5)
+            ?: config.killSwitch.speedPreset.label.take(5)
+        val msPart = state.engineTelemetry?.elapsedMs?.takeIf { it > 0L }?.let { " ${it}ms" } ?: ""
+        val hudText = "$modeShort · $turnPart · $presetShort$msPart"
+
+        val physics = state.physicsAuditStats
+        val healthColor = when {
+            physics.flaggedCoords.isNotEmpty() || (physics.totalAudits > 0 && physics.lastPrecision < 0.70f) -> COLOR_CORAL
+            cachedUncertainCount >= 3 || physics.mismatchCount > 0 -> COLOR_AMBER
+            else -> COLOR_EMERALD
+        }
+
+        textPaint.textSize = sp(9.5f)
+        val tw = textPaint.measureText(hudText)
+        val dotSpace = dp(10f)
+        val halfW = (tw + dotSpace) / 2f + dp(7f)
+        val cx = ((roiL + roiR) * 0.5f)
+            .coerceIn(halfW + dp(4f), (viewW - halfW - dp(4f)).coerceAtLeast(halfW + dp(4f)))
+        val hudCandidates = if (roiT >= dp(58f)) {
+            floatArrayOf(roiT - dp(45f), roiT - dp(63f), roiT - dp(26f), roiB + dp(54f))
+        } else {
+            floatArrayOf(roiB + dp(52f), roiB + dp(70f), roiB + dp(88f), roiB + dp(34f))
+        }
+        val cy = resolveNonOverlappingPillY(
+            cx = cx,
+            halfW = halfW,
+            topPad = dp(10f),
+            botPad = dp(4f),
+            candidateBaselines = hudCandidates,
+            offX = offX,
+            offY = offY,
+            fullW = fullW,
+            fullH = fullH,
+            viewH = viewH
+        )
+        rectF.set(cx - halfW, cy - dp(10f), cx + halfW, cy + dp(4f))
+        pillBgPaint.color = withPillAlpha(COLOR_PILL_BG)
+        pillBorderPaint.color = withPillAlpha(healthColor)
+        val oldBorderW = pillBorderPaint.strokeWidth
+        pillBorderPaint.strokeWidth = dp(1.2f)
+        canvas.drawRoundRect(rectF, dp(8f), dp(8f), pillBgPaint)
+        canvas.drawRoundRect(rectF, dp(8f), dp(8f), pillBorderPaint)
+        pillBorderPaint.strokeWidth = oldBorderW
+
+        fillPaint.color = withPillAlpha(healthColor)
+        val dotX = rectF.left + dp(7.5f)
+        val dotY = (rectF.top + rectF.bottom) * 0.5f
+        canvas.drawCircle(dotX, dotY, dp(2.8f), fillPaint)
+
+        val oldTextColor = textPaint.color
+        textPaint.color = withPillAlpha(COLOR_TEXT_LIGHT)
+        canvas.drawText(hudText, dotX + dp(6.5f), cy, textPaint)
+        textPaint.color = oldTextColor
+        recordPillExclude(rectF, offX, offY, fullW, fullH)
     }
 
     private fun drawSwapPerimeterFrame(
@@ -708,13 +988,23 @@ class OverlayMarkerView(context: Context) : View(context) {
             val tw = textPaint.measureText(label)
             val halfW = tw / 2f + dp(6f)
             val cx = labelAnchorX.coerceIn(halfW + dp(4f), (viewW - halfW - dp(4f)).coerceAtLeast(halfW + dp(4f)))
-            val outsideTopY = roiT - dp(23f)
-            val outsideBottomY = roiB + dp(31f)
-            val cy = if (outsideTopY >= dp(14f)) {
-                outsideTopY
+            val labelCandidates = if (roiT >= dp(37f)) {
+                floatArrayOf(roiT - dp(24f), roiT - dp(42f), roiT - dp(60f), roiB + dp(32f), roiB + dp(50f))
             } else {
-                outsideBottomY.coerceIn(roiB + dp(16f), (viewH - dp(8f)).coerceAtLeast(roiB + dp(16f)))
+                floatArrayOf(roiB + dp(32f), roiB + dp(50f), roiB + dp(68f))
             }
+            val cy = resolveNonOverlappingPillY(
+                cx = cx,
+                halfW = halfW,
+                topPad = dp(11f),
+                botPad = dp(4f),
+                candidateBaselines = labelCandidates,
+                offX = offX,
+                offY = offY,
+                fullW = fullW,
+                fullH = fullH,
+                viewH = viewH
+            )
             rectF.set(cx - halfW, cy - dp(11f), cx + halfW, cy + dp(4f))
             val pillEmerald = withPillAlpha(emeraldBase)
             pillBgPaint.color = withPillAlpha(COLOR_PILL_BG)
@@ -771,25 +1061,34 @@ class OverlayMarkerView(context: Context) : View(context) {
         cellW: Float,
         cellH: Float,
         details: List<SampledCellInfo>,
-        skipCoords: Set<CellCoord>
+        skipCoords: Set<CellCoord>,
+        physicsFlagged: Set<CellCoord> = emptySet()
     ) {
-        val warnColor = withBoardAlpha(Color.argb(175, 251, 146, 60)) // subtle amber/orange
+        val warnColor = withBoardAlpha(Color.argb(185, 251, 146, 60)) // subtle amber/orange
+        val physicsColor = withBoardAlpha(Color.argb(215, 251, 113, 133)) // crisp coral for physics-diff flags
         val inset = min(cellW, cellH) * 0.08f
         val tick = min(cellW, cellH) * 0.22f
         val dotR = dp(2.3f).coerceAtMost(min(cellW, cellH) * 0.08f)
-        thinFramePaint.color = warnColor
         thinFramePaint.strokeWidth = dp(1.4f)
         thinFramePaint.pathEffect = null
-        fillPaint.color = warnColor
 
+        val handledCoords = HashSet<CellCoord>()
         for (info in details) {
             val coord = info.coord
             if (coord in skipCoords) continue
             if (coord.row !in 0 until config.rows || coord.col !in 0 until config.cols) continue
-            val isUncertain = info.content is CellContent.Unknown ||
+            val isPhysicsFlagged = coord in physicsFlagged
+            val isUncertain = isPhysicsFlagged ||
+                info.content is CellContent.Unknown ||
                 (info.content as? CellContent.ColorPiece)?.uncertainKind == true ||
+                (info.content as? CellContent.SpecialPiece)?.uncertainKind == true ||
                 info.confidence < 0.72f
             if (!isUncertain) continue
+
+            handledCoords.add(coord)
+            val strokeColor = if (isPhysicsFlagged) physicsColor else warnColor
+            thinFramePaint.color = strokeColor
+            fillPaint.color = strokeColor
 
             val l = roiL + coord.col * cellW + inset
             val t = roiT + coord.row * cellH + inset
@@ -800,7 +1099,24 @@ class OverlayMarkerView(context: Context) : View(context) {
             canvas.drawLine(l, t, l, t + tick, thinFramePaint)
             canvas.drawLine(r - tick, b, r, b, thinFramePaint)
             canvas.drawLine(r, b - tick, r, b, thinFramePaint)
-            // Small amber dot at top-right corner
+            // Small warning dot at top-right corner
+            canvas.drawCircle(r - dotR * 0.8f, t + dotR * 0.8f, dotR, fillPaint)
+        }
+
+        // Draw any physics-flagged coordinate even if absent from details list
+        thinFramePaint.color = physicsColor
+        fillPaint.color = physicsColor
+        for (coord in physicsFlagged) {
+            if (coord in skipCoords || coord in handledCoords) continue
+            if (coord.row !in 0 until config.rows || coord.col !in 0 until config.cols) continue
+            val l = roiL + coord.col * cellW + inset
+            val t = roiT + coord.row * cellH + inset
+            val r = roiL + (coord.col + 1) * cellW - inset
+            val b = roiT + (coord.row + 1) * cellH - inset
+            canvas.drawLine(l, t, l + tick, t, thinFramePaint)
+            canvas.drawLine(l, t, l, t + tick, thinFramePaint)
+            canvas.drawLine(r - tick, b, r, b, thinFramePaint)
+            canvas.drawLine(r, b - tick, r, b, thinFramePaint)
             canvas.drawCircle(r - dotR * 0.8f, t + dotR * 0.8f, dotR, fillPaint)
         }
     }
@@ -951,6 +1267,7 @@ class OverlayMarkerView(context: Context) : View(context) {
         private val COLOR_GRID_CYAN = Color.parseColor("#AA38BDF8")
         private val COLOR_AMBER = Color.parseColor("#FBBF24")
         private val COLOR_ORANGE = Color.parseColor("#FB923C")
+        private val COLOR_CORAL = Color.parseColor("#FB7185")
         private val COLOR_EMERALD = Color.parseColor("#34D399")
         private val COLOR_VIOLET = Color.parseColor("#A78BFA")
         private val COLOR_SLATE = Color.parseColor("#CBD5E1")

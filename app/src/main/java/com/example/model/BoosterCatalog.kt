@@ -425,7 +425,10 @@ object BoosterCatalog {
     fun effectiveChargeCost(booster: BoosterEntry?, params: EventParameters): Int {
         val base = booster?.chargeCostBlue ?: 7
         val boostedDelta = if (params.hasModifier(ModifierId.BOOSTED)) -1 else 0
-        val rampUpDelta = if (params.hasModifier(ModifierId.RAMP_UP)) params.boosterActivationsThisTurn else 0
+        val roundActivations = maxOf(params.boosterActivationsThisRound, params.boosterActivationsThisTurn)
+        val rampUpDelta = if (params.hasModifier(ModifierId.RAMP_UP)) {
+            if (params.hasModifier(ModifierId.LIMITED_ACTIVATIONS)) roundActivations.coerceAtMost(2) else roundActivations
+        } else 0
         val raw = (base + boostedDelta + rampUpDelta).coerceAtLeast(3)
         return if (params.hasModifier(ModifierId.SUPER_SPRINT)) ((raw + 1) / 2).coerceAtLeast(2) else raw
     }

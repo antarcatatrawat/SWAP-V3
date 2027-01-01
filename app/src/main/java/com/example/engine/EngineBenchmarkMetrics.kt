@@ -243,7 +243,8 @@ object OracleRegretRunner {
         params: EventParameters,
         presets: List<EngineSpeedPreset> = EngineSpeedPreset.entries,
         oracleSamples: Int = 140,
-        weights: UtilityWeights = UtilityWeights()
+        weights: UtilityWeights = UtilityWeights(),
+        clearCacheBetweenPresets: Boolean = true
     ): List<PresetOracleRegret> {
         val strategy = StrategyProfileResolver.resolve(mode, params)
         val boardSig = board.signature()
@@ -300,7 +301,7 @@ object OracleRegretRunner {
         val bestOracleUtility = oracleEntry?.value ?: 0.0
 
         return presets.map { preset ->
-            RecommendationEngineV2.clearCache()
+            if (clearCacheBetweenPresets) RecommendationEngineV2.clearCache()
             val res = RecommendationEngineV2.evaluate(
                 board = board,
                 mode = mode,

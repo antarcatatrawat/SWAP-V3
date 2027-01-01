@@ -83,20 +83,32 @@ object PhysicsDiffValidator {
         }
 
         for (coord in expectedCleared) {
-            val preCell = preBoard.cellAt(coord)
-            val postCell = postBoard.cellAt(coord)
-            val changed = !cellsMatchStructurally(preCell, postCell)
-            if (changed) {
+            if (!cellsMatchStructurally(preBoard.cellAt(coord), postBoard.cellAt(coord))) {
                 changedCount++
-            } else {
-                // Tile expected to clear stayed identical in place -> check false special or misdetected blocker
-                when {
-                    preCell is CellContent.SpecialPiece && !preCell.blocker.isImmovable -> falseSpecials += coord
-                    postCell is CellContent.ColorPiece && !postCell.blocker.isNone -> falseBlockers += coord
-                    preCell is CellContent.ColorPiece && preCell.blocker.isNone && postCell is CellContent.ColorPiece -> {
-                        // A supposedly movable tile refused to move at swap coords -> suspect undetected blocker or wrong frame
-                        if (coord == recommendedSwap.a || coord == recommendedSwap.b) {
-                            falseBlockers += coord
+            }
+        }
+
+        // Detect if the player likely played a DIFFERENT legal swap elsewhere on the board
+        // (swap coords untouched while several unrelated cells changed cleanly).
+        val swapTouched = !cellsMatchStructurally(preBoard.cellAt(recommendedSwap.a), postBoard.cellAt(recommendedSwap.a)) ||
+            !cellsMatchStructurally(preBoard.cellAt(recommendedSwap.b), postBoard.cellAt(recommendedSwap.b))
+        val likelyAlternateMove = !swapTouched && changedCount == 0 && totalTotalChanged >= 3
+
+        if (!likelyAlternateMove) {
+            for (coord in expectedCleared) {
+                val preCell = preBoard.cellAt(coord)
+                val postCell = postBoard.cellAt(coord)
+                val changed = !cellsMatchStructurally(preCell, postCell)
+                if (!changed) {
+                    // Tile expected to clear stayed identical in place -> check false special or misdetected blocker
+                    when {
+                        preCell is CellContent.SpecialPiece && !preCell.blocker.isImmovable -> falseSpecials += coord
+                        postCell is CellContent.ColorPiece && !postCell.blocker.isNone -> falseBlockers += coord
+                        preCell is CellContent.ColorPiece && preCell.blocker.isNone && postCell is CellContent.ColorPiece -> {
+                            // A supposedly movable tile refused to move at swap coords -> suspect undetected blocker or wrong frame
+                            if (coord == recommendedSwap.a || coord == recommendedSwap.b) {
+                                falseBlockers += coord
+                            }
                         }
                     }
                 }
@@ -107,8 +119,12 @@ object PhysicsDiffValidator {
         val totalCells = (preBoard.rows * preBoard.cols).coerceAtLeast(1)
         val boardTurnover = totalTotalChanged.toFloat() / totalCells
         val precision = (changedCount.toFloat() / expectedCleared.size.coerceAtLeast(1)).coerceIn(0f, 1f)
-        val consistent = precision >= 0.45f && boardTurnover <= 0.85f && falseBlockers.size <= 1
-        val reliableForLearning = consistent && postBoard.unknownRatio() <= 0.15f && boardTurnover <= 0.65f
+        val consistent = if (likelyAlternateMove) {
+            boardTurnover <= 0.85f
+        } else {
+            precision >= 0.45f && boardTurnover <= 0.85f && falseBlockers.size <= 1
+        }
+        val reliableForLearning = consistent && !likelyAlternateMove && postBoard.unknownRatio() <= 0.15f && boardTurnover <= 0.65f
 
         return PhysicsDiffReport(
             isPhysicsConsistent = consistent,

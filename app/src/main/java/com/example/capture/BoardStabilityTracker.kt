@@ -142,7 +142,7 @@ class BoardStabilityTracker {
         )
     }
 
-    fun reset() {
+    fun reset(resetProfile: Boolean = true) {
         lastBoard = null
         lastStructuralSignature = null
         lastUnknownRatio = 0f
@@ -151,6 +151,9 @@ class BoardStabilityTracker {
         lobbyStreak = 0
         pendingProfile = null
         pendingProfileStreak = 0
+        if (resetProfile) {
+            committedProfile = ColorProfileKind.NORMAL
+        }
     }
 }
 

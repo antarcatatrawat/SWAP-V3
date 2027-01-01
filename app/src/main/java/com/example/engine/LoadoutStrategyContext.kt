@@ -23,7 +23,8 @@ data class LoadoutStrategyContext(
     val isRecolorOrTransformBooster: Boolean,
     val snowballSelfCharge: Boolean,
     val boosterFillerBias: Double,
-    val conflictWithColorCrush: Boolean
+    val conflictWithColorCrush: Boolean,
+    val isChargeEstimated: Boolean = false
 ) {
     val hasEnergyBoost: Boolean get() = "energy_boost" in availablePerkIds
     val hasDetonator: Boolean get() = "detonator" in availablePerkIds
@@ -47,12 +48,19 @@ data class LoadoutStrategyContext(
             params: EventParameters,
             strategy: StrategyProfile
         ): LoadoutStrategyContext {
-            val booster = BoosterCatalog.findById(params.activeBoosterId)
-                ?: params.activeBoosterId?.let { BoosterCatalog.genericFallback(it) }
+            val knownBooster = BoosterCatalog.findById(params.activeBoosterId)
+            val booster = knownBooster ?: params.activeBoosterId?.let { BoosterCatalog.genericFallback(it) }
             val catalogCost = BoosterCatalog.effectiveChargeCost(booster, params)
             val detectedTarget = params.boosterChargeTarget?.takeIf { it in 2..14 }
-            val targetCost = detectedTarget ?: catalogCost
-            val current = params.boosterChargeCurrent?.coerceIn(0, targetCost)
+            val targetCost = if (knownBooster != null) {
+                catalogCost
+            } else {
+                detectedTarget ?: catalogCost
+            }
+            val current = when {
+                params.isBoosterReady -> targetCost
+                else -> params.boosterChargeCurrent?.coerceIn(0, (targetCost - 1).coerceAtLeast(0))
+            }
             val remaining = if (params.isBoosterReady) {
                 0
             } else {
@@ -83,7 +91,8 @@ data class LoadoutStrategyContext(
                 isRecolorOrTransformBooster = isTransform,
                 snowballSelfCharge = booster?.snowballSelfCharge == true,
                 boosterFillerBias = booster?.chargingFillerBias ?: 1.0,
-                conflictWithColorCrush = booster?.conflictWithColorCrush == true && strategy.colorCrushNonEnergy
+                conflictWithColorCrush = booster?.conflictWithColorCrush == true && strategy.colorCrushNonEnergy,
+                isChargeEstimated = params.isBoosterChargeEstimated && !params.isBoosterReady
             )
         }
     }

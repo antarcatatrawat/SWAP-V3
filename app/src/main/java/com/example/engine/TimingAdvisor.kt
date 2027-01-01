@@ -43,7 +43,12 @@ object TimingAdvisor {
         val booster = loadout.booster
         val cost = loadout.effectiveChargeTarget
         val curCharge = loadout.chargeCurrent
-        val progressLabel = if (params.isBoosterReady) "Siap" else curCharge?.let { "$it/$cost" } ?: "?/$cost"
+        val estPrefix = if (loadout.isChargeEstimated) "~" else ""
+        val progressLabel = when {
+            params.isBoosterReady -> "Siap ($cost/$cost)"
+            curCharge != null -> "$estPrefix$curCharge/$cost"
+            else -> "?/$cost"
+        }
 
         val timeLeft = if (strategy.effectiveModeId == "cosmic_rush") {
             params.oxygenSeconds
@@ -53,7 +58,8 @@ object TimingAdvisor {
 
         // Limited Activations cap (max 2 activations per round)
         val cap = strategy.maxActivationsPerRound
-        if (cap != null && params.boosterActivationsThisTurn >= cap) {
+        val roundActs = maxOf(params.boosterActivationsThisRound, params.boosterActivationsThisTurn)
+        if (cap != null && roundActs >= cap) {
             return TimingAdvice(
                 shortChip = "Booster: Batas $cap/ronde",
                 detail = "Limited Activations — batas $cap aktivasi booster pada ronde ini sudah tercapai.",
@@ -79,7 +85,7 @@ object TimingAdvisor {
                 val name = booster?.shortName ?: "Booster"
                 return if (timeLeft < animSec) {
                     TimingAdvice(
-                        shortChip = "Booster: Tak cukup waktu (0d)",
+                        shortChip = "Tahan: Waktu tipis (0d)",
                         detail = "Animasi $name (±${animSec}s) melewati batas keras 0 detik ${strategy.officialMode.displayName}.",
                         actionKind = BoosterActionKind.HOLD_TIMER_OR_CAP,
                         pillLabel = "Tahan (0d)",
@@ -87,8 +93,8 @@ object TimingAdvisor {
                     )
                 } else {
                     TimingAdvice(
-                        shortChip = "Booster: Aktif SEKARANG!",
-                        detail = "Timer ${strategy.officialMode.displayName} mengunci di 0 detik — aktifkan sebelum habis!",
+                        shortChip = "TEKAN SEKARANG! (0d)",
+                        detail = "Timer ${strategy.officialMode.displayName} mengunci di 0 detik — tekan booster sebelum habis!",
                         actionKind = BoosterActionKind.ACTIVATE_NOW,
                         pillLabel = "Aktifkan!",
                         chargeProgressText = progressLabel
@@ -101,7 +107,7 @@ object TimingAdvisor {
         if (moveZone == MoveZone.LAST && params.isBoosterReady) {
             val targetSuffix = boosterTarget?.shortLabel?.takeIf { boosterTarget.readinessScore > 0 }?.let { " ($it)" } ?: ""
             return TimingAdvice(
-                shortChip = "Booster: Pakai sekarang$targetSuffix",
+                shortChip = "TEKAN SEKARANG$targetSuffix",
                 detail = "LAST! — keselamatan langkah terakhir mengalahkan pertimbangan menahan booster.",
                 actionKind = BoosterActionKind.ACTIVATE_NOW,
                 pillLabel = "Aktifkan!",
@@ -110,21 +116,21 @@ object TimingAdvisor {
         }
         if (params.isOxygenCritical(mode) && params.isBoosterReady) {
             return TimingAdvice(
-                shortChip = "Booster: Aktif (jeda O2)",
-                detail = "Oksigen kritis — aktivasi booster menjeda konsumsi O2 (tidak selama efek lanjutannya).",
+                shortChip = "TEKAN: Jeda O2",
+                detail = "Oksigen kritis — tekan booster sekarang untuk menjeda konsumsi O2 sementara.",
                 actionKind = BoosterActionKind.ACTIVATE_NOW,
                 pillLabel = "Aktif Jeda O2",
                 chargeProgressText = progressLabel
             )
         }
 
-        // Ready booster timing (when ready, decide ACTIVATE_NOW vs HOLD_AFTER_MOVE vs HOLD_TIMER_OR_CAP)
+        // Ready booster timing (when ready, adaptively decide ACTIVATE_NOW vs HOLD_AFTER_MOVE vs HOLD_TIMER_OR_CAP)
         if (params.isBoosterReady) {
             val animSec = booster?.animationLengthSeconds ?: 2.2f
             if (strategy.timerRule == TimerPauseRule.RUNS_DURING_ANIMATION && timeLeft != null && timeLeft <= 7 && animSec >= 2.5f) {
                 return TimingAdvice(
-                    shortChip = "Booster: Tahan (waktu)",
-                    detail = "${booster?.shortName ?: "Booster"} beranimasi ±${animSec}s — timer tidak berhenti di ${strategy.officialMode.displayName}.",
+                    shortChip = "Tahan: Waktu tipis",
+                    detail = "${booster?.shortName ?: "Booster"} beranimasi ±${animSec}s — timer terus berjalan di ${strategy.officialMode.displayName}.",
                     actionKind = BoosterActionKind.HOLD_TIMER_OR_CAP,
                     pillLabel = "Tahan (Waktu)",
                     chargeProgressText = progressLabel
@@ -132,7 +138,7 @@ object TimingAdvisor {
             }
             if (boosterTarget?.missingRequirementWarning != null && boosterTarget.readinessScore == 0) {
                 return TimingAdvice(
-                    shortChip = "Booster: ${boosterTarget.missingRequirementWarning}",
+                    shortChip = "Tahan: ${boosterTarget.missingRequirementWarning}",
                     detail = boosterTarget.detailReason,
                     actionKind = BoosterActionKind.HOLD_CHARGING,
                     pillLabel = boosterTarget.missingRequirementWarning,
@@ -141,6 +147,9 @@ object TimingAdvisor {
             }
             val swapEv = topMcEv ?: topSim?.directPoints?.toDouble()
             val boosterSimPts = boosterTarget?.simulatedPointsEstimate?.toDouble()
+            val topBlueGain = (topSim?.chargeBlueLower ?: 0) + (topSim?.chestChargeBonus ?: 0)
+            val canRechargeAnother = cap == null || (roundActs + 1) < cap
+            val hasExtraMove = (topSim?.extraMoveCount ?: 0) > 0
             val criticalWinUrgent = moveZone == MoveZone.CRITICAL &&
                 boosterTarget?.isReadyToActivate == true &&
                 boosterSimPts != null &&
@@ -148,60 +157,86 @@ object TimingAdvisor {
                 boosterSimPts >= swapEv + 22.0 &&
                 (topWinProb == null || topWinProb < 0.48)
 
-            val safeToKeepCreatedSpecial = !strategy.isPvpOpponentActive || (topSim?.extraMoveCount ?: 0) > 0
-            if (!criticalWinUrgent && topSim != null && (topSim.extraMoveCount > 0 || (topSim.createdSpecials.isNotEmpty() && safeToKeepCreatedSpecial))) {
+            // Hold when Swap #1 grants an Extra Move or safely creates a special without wiping it via booster
+            val safeToKeepCreatedSpecial = !strategy.isPvpOpponentActive || hasExtraMove
+            val heavySnowballOverflow = topBlueGain >= 4 && canRechargeAnother && booster?.snowballSelfCharge == true && !hasExtraMove
+            if (!criticalWinUrgent && topSim != null && !heavySnowballOverflow && (hasExtraMove || (topSim.createdSpecials.isNotEmpty() && safeToKeepCreatedSpecial))) {
                 val pattern = booster?.activationPatternNote?.let { " ($it)" } ?: ""
-                val extraReason = if (loadout.isRecolorOrTransformBooster) {
-                    "Ambil Match 4+/Special #1 dulu agar tidak terhapus efek ${booster?.shortName ?: "booster"}$pattern."
-                } else {
-                    "Manfaatkan setup/extra move #1 dulu sebelum aktifkan ${booster?.shortName ?: "booster"}$pattern."
+                val extraReason = when {
+                    hasExtraMove && loadout.isRecolorOrTransformBooster ->
+                        "Swap #1 memberi Extra Move — geser #1 dulu agar setup tidak terhapus ${booster?.shortName ?: "booster"}$pattern."
+                    hasExtraMove ->
+                        "Swap #1 memberi Extra Move — mainkan #1 dulu sebelum menekan ${booster?.shortName ?: "booster"}$pattern."
+                    loadout.isRecolorOrTransformBooster ->
+                        "Ambil Match 4+/Special #1 dulu agar tidak terhapus efek ${booster?.shortName ?: "booster"}$pattern."
+                    else ->
+                        "Manfaatkan setup/special #1 dulu sebelum aktifkan ${booster?.shortName ?: "booster"}$pattern."
                 }
                 return TimingAdvice(
-                    shortChip = "Booster: Sesudah ini",
+                    shortChip = if (hasExtraMove) "Tahan: Extra Move #1" else "Tahan: Sesudah #1",
                     detail = extraReason,
                     actionKind = BoosterActionKind.HOLD_AFTER_MOVE,
                     pillLabel = "Sesudah #1",
                     chargeProgressText = progressLabel
                 )
             }
-            if (boosterTarget != null && !boosterTarget.isReadyToActivate) {
+
+            val preventMassiveOverflow = topBlueGain >= 4 &&
+                canRechargeAnother &&
+                !hasExtraMove &&
+                boosterTarget != null &&
+                boosterTarget.readinessScore >= (boosterTarget.readinessThreshold - 15).coerceAtLeast(35)
+
+            val isUnmappedNoneFallback = boosterTarget != null &&
+                boosterTarget.targetType == BoosterTargetType.NONE &&
+                boosterTarget.isEstimated &&
+                booster?.id !in setOf("mastermind", "butler_bot")
+
+            if (boosterTarget != null && !boosterTarget.isReadyToActivate && !preventMassiveOverflow && !isUnmappedNoneFallback) {
                 val missing = boosterTarget.missingRequirementWarning?.let { " • $it" } ?: ""
                 return TimingAdvice(
-                    shortChip = "Booster: Tahan (Setup)",
+                    shortChip = "Tahan: Setup belum siap",
                     detail = "${boosterTarget.detailReason} (Skor siap ${boosterTarget.readinessScore}/${boosterTarget.readinessThreshold})$missing",
                     actionKind = BoosterActionKind.HOLD_AFTER_MOVE,
                     pillLabel = "Sesudah #1",
                     chargeProgressText = progressLabel
                 )
             }
+
             // In non-PvP modes, if MC EV of swap #1 cleanly beats simulated booster clear and booster isn't snowballing, take swap #1 first
             if (!criticalWinUrgent &&
                 !strategy.isPvpOpponentActive &&
                 moveZone != MoveZone.CRITICAL &&
                 booster?.snowballSelfCharge != true &&
+                !preventMassiveOverflow &&
                 swapEv != null &&
                 boosterSimPts != null &&
                 swapEv >= boosterSimPts + 18.0
             ) {
                 return TimingAdvice(
-                    shortChip = "Booster: Sesudah #1 (MC EV)",
-                    detail = "MC EV swap #1 (~${swapEv.toInt()} pts) melampaui simulasi target booster (~${boosterSimPts.toInt()} pts) — ambil swap #1 dulu.",
+                    shortChip = "Tahan: Swap #1 lebih unggul",
+                    detail = "Swap #1 (~${swapEv.toInt()} pts) melampaui simulasi booster (~${boosterSimPts.toInt()} pts) — ambil swap #1 dulu.",
                     actionKind = BoosterActionKind.HOLD_AFTER_MOVE,
                     pillLabel = "Sesudah #1",
                     chargeProgressText = progressLabel
                 )
             }
+
             val soloNote = if (!strategy.officialMode.isPvP && booster?.soloStatus == VerificationStatus.UNKNOWN) {
                 " • efek Solo belum terkonfirmasi (konservatif)"
             } else ""
             val economyNote = if (!params.shieldActive && params.stakesMultiplier >= 3 && booster?.tier?.isPremiumLegends == true) {
                 " • Stakes x${params.stakesMultiplier} tanpa Shield"
             } else ""
+            val antiWasteAlert = topBlueGain >= 3 && canRechargeAnother
             val readyDetail = buildString {
+                if (antiWasteAlert) {
+                    append("Swap #1 menghasilkan +$topBlueGain energi — tekan booster dulu agar pengisian tidak terbuang! • ")
+                }
                 if (boosterTarget != null) {
                     append(boosterTarget.detailReason)
                     if (boosterSimPts != null && swapEv != null) {
-                        append(" • Sim booster ~${boosterSimPts.toInt()} vs MC swap #1 ~${swapEv.toInt()}")
+                        append(" • Sim booster ~${boosterSimPts.toInt()} vs Swap #1 ~${swapEv.toInt()}")
                     }
                     if (boosterTarget.isEstimated) append(" (ESTIMATED)")
                     append(" • ")
@@ -209,9 +244,9 @@ object TimingAdvisor {
                 append("${booster?.shortName ?: "Booster"} siap: ")
                 append(
                     when {
-                        booster?.snowballSelfCharge == true -> "berpotensi mengisi ulang bar sendiri — aktifkan sekarang!"
+                        booster?.snowballSelfCharge == true -> "berpotensi mengisi ulang bar sendiri — tekan sekarang!"
                         booster != null -> booster.summaryHint
-                        else -> "aktifkan sebelum giliran berakhir."
+                        else -> "tekan sebelum giliran berakhir."
                     }
                 )
                 if (topWinProb != null && moveZone == MoveZone.CRITICAL) {
@@ -223,10 +258,10 @@ object TimingAdvisor {
                 append(soloNote)
                 append(economyNote)
             }
-            val activeChip = if (boosterTarget != null && boosterTarget.shortLabel.isNotBlank()) {
-                "Booster: ${boosterTarget.shortLabel}"
-            } else {
-                "Booster: Aktif sekarang"
+            val activeChip = when {
+                antiWasteAlert -> "TEKAN: Anti-buang +$topBlueGain"
+                boosterTarget != null && boosterTarget.shortLabel.isNotBlank() -> "TEKAN: ${boosterTarget.shortLabel}"
+                else -> "TEKAN BOOSTER SEKARANG"
             }
             return TimingAdvice(
                 shortChip = activeChip,
@@ -239,11 +274,12 @@ object TimingAdvisor {
 
         // Charging phase: evaluate remaining charge needed against #1 lower vs upper cascade range
         val remaining = loadout.remainingChargeNeeded
-        val holdTag = if (curCharge != null) "Tahan $curCharge/$cost" else "Tahan"
+        val holdTag = if (curCharge != null) "Tahan $estPrefix$curCharge/$cost" else "Tahan"
         if (perkAdvice != null && perkAdvice.useBeforePrimarySwap) {
             return TimingAdvice(
                 shortChip = "Perk: ${perkAdvice.shortBadge}",
                 detail = perkAdvice.detail,
+                isFragileChargeEstimate = loadout.isChargeEstimated,
                 actionKind = BoosterActionKind.HOLD_CHARGING,
                 pillLabel = perkAdvice.shortBadge,
                 chargeProgressText = progressLabel
@@ -251,12 +287,12 @@ object TimingAdvisor {
         }
         if (topSim != null) {
             val costTag = if (strategy.boosterCostHalf) " (½ Super Sprint)" else if (strategy.boosterCostDelta < 0) " (Boosted)" else ""
-            val low = topSim.chargeBlueLower
-            val high = topSim.chargeBlueUpper
+            val low = topSim.chargeBlueLower + topSim.chestChargeBonus
+            val high = topSim.chargeBlueUpper + topSim.chestChargeBonus
             if (high >= remaining && low < remaining) {
                 return TimingAdvice(
-                    shortChip = "Charge: Rapuh ($low–$high / butuh $remaining)",
-                    detail = "Aktivasi butuh $remaining energi lagi — bergantung refill/cascade (target $cost$costTag, ESTIMATED).",
+                    shortChip = "Isi $progressLabel: Rapuh ($low–$high / butuh $remaining)",
+                    detail = "Butuh $remaining energi lagi — bergantung refill/cascade (target $cost$costTag, ESTIMATED).",
                     isFragileChargeEstimate = true,
                     actionKind = BoosterActionKind.HOLD_CHARGING,
                     pillLabel = holdTag,
@@ -265,17 +301,19 @@ object TimingAdvisor {
             }
             if (low >= remaining) {
                 return TimingAdvice(
-                    shortChip = "Charge: Penuh setelah #1 ($low+)",
-                    detail = "Swap #1 langsung memenuhi sisa kebutuhan ($remaining/$cost$costTag) — siap aktif di giliran ini!",
+                    shortChip = "Isi $progressLabel: Penuh sesudah #1 ($low+)",
+                    detail = "Swap #1 langsung memenuhi sisa kebutuhan ($remaining/$cost$costTag) — siap ditekan giliran ini!",
+                    isFragileChargeEstimate = loadout.isChargeEstimated,
                     actionKind = BoosterActionKind.HOLD_CHARGING,
-                    pillLabel = if (curCharge != null) "Isi→Aktif $curCharge/$cost" else "Isi→Aktif!",
+                    pillLabel = if (curCharge != null) "Isi→Aktif $estPrefix$curCharge/$cost" else "Isi→Aktif!",
                     chargeProgressText = progressLabel
                 )
             }
             if (specialCountOnBoard >= 2 && topSim.triggeredSpecials.isEmpty() && !loadout.hasDetonator) {
                 return TimingAdvice(
-                    shortChip = "Booster: Tahan ($progressLabel)",
+                    shortChip = "Tahan ($progressLabel)",
                     detail = "Ada $specialCountOnBoard special di papan; kumpulkan sisa $remaining energi dulu.",
+                    isFragileChargeEstimate = loadout.isChargeEstimated,
                     actionKind = BoosterActionKind.HOLD_CHARGING,
                     pillLabel = holdTag,
                     chargeProgressText = progressLabel
@@ -283,8 +321,9 @@ object TimingAdvisor {
             }
             if (topSim.createdSpecials.any { it == SpecialType.LIGHTNING || it == SpecialType.BOMB }) {
                 return TimingAdvice(
-                    shortChip = "Booster: Tahan ($progressLabel)",
+                    shortChip = "Tahan ($progressLabel)",
                     detail = "Ambil special besar dari langkah #1 sambil mengisi sisa $remaining energi.",
+                    isFragileChargeEstimate = loadout.isChargeEstimated,
                     actionKind = BoosterActionKind.HOLD_CHARGING,
                     pillLabel = holdTag,
                     chargeProgressText = progressLabel
@@ -293,12 +332,13 @@ object TimingAdvisor {
         }
 
         return TimingAdvice(
-            shortChip = "Booster: Tahan ($progressLabel)",
+            shortChip = "Tahan ($progressLabel)",
             detail = if (booster != null) {
-                "Kumpulkan $remaining energi lagi untuk ${booster.shortName} (progress $progressLabel)."
+                "Kumpulkan $remaining energi lagi untuk ${booster.shortName} (progress $progressLabel${if (loadout.isChargeEstimated) ", estimasi bar visual" else ""})."
             } else {
-                "Kumpulkan Blue Star untuk mengisi bar booster ($progressLabel)."
+                "Kumpulkan energi untuk mengisi bar booster ($progressLabel${if (loadout.isChargeEstimated) ", estimasi bar visual" else ""})."
             },
+            isFragileChargeEstimate = loadout.isChargeEstimated,
             actionKind = BoosterActionKind.HOLD_CHARGING,
             pillLabel = holdTag,
             chargeProgressText = progressLabel

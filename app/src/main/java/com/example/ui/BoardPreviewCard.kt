@@ -201,6 +201,11 @@ fun BoardPreviewCard(
                                 }
                                 val textInk = when (cell) {
                                     is CellContent.ColorPiece -> if (cell.color == PieceColor.YELLOW || cell.color == PieceColor.WHITE) MaterialTheme.colorScheme.onPrimary else Color.White
+                                    is CellContent.SpecialPiece -> when (cell.baseColor) {
+                                        PieceColor.YELLOW, PieceColor.WHITE -> MaterialTheme.colorScheme.onPrimary
+                                        null -> MaterialTheme.colorScheme.onSurface
+                                        else -> Color.White
+                                    }
                                     else -> MaterialTheme.colorScheme.onSurface
                                 }
                                 Box(

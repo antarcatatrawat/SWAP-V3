@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.RestartAlt
@@ -338,6 +339,9 @@ fun SettingsTabScreen(
                 TacticalToggleRow("Deteksi Keping Special", ks.enableSpecialDetector, "ks_spec") {
                     viewModel.updateKillSwitch { it.copy(enableSpecialDetector = !it.enableSpecialDetector) }
                 }
+                TacticalToggleRow("Cek Silang 2-Model Special", ks.enableSpecialCrossCheck, "ks_spec_xcheck") {
+                    viewModel.updateKillSwitch { it.copy(enableSpecialCrossCheck = !it.enableSpecialCrossCheck) }
+                }
                 TacticalToggleRow("Auto-Sembunyi di Luar Game", ks.enableAutoHideNonGame, "ks_autohide") {
                     viewModel.updateKillSwitch { it.copy(enableAutoHideNonGame = !it.enableAutoHideNonGame) }
                 }
@@ -485,6 +489,18 @@ fun SettingsTabScreen(
                         Spacer(Modifier.width(4.dp))
                         Text("Hapus Data", color = MaterialTheme.colorScheme.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                }
+                OutlinedButton(
+                    onClick = { viewModel.openSheet(ActiveSheet.AUDIT) },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_audit_sheet_button")
+                ) {
+                    Icon(Icons.Outlined.Analytics, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Audit Akurasi & Kalibrasi")
                 }
             }
         }

@@ -17,7 +17,11 @@ data class QuickPreset(
     val gridDim: Int = 7,
     val modifiers: Set<ModifierId> = emptySet(),
     val hotColor: PieceColor? = null,
-    val totalRounds: Int? = null
+    val totalRounds: Int? = null,
+    val mutationLabVariant: MutationLabVariant = MutationLabVariant.SOLO,
+    val soloQuestSubModeId: String? = null,
+    val energizedColors: Set<PieceColor> = emptySet(),
+    val extraMoveMinMatch: Int = 4
 ) {
     companion object {
         val defaultTemplates: List<QuickPreset> = listOf(
@@ -133,7 +137,11 @@ object CalibrationJsonCodec {
             append("\"gridDim\":").append(preset.gridDim).append(',')
             append("\"modifiers\":").append(encodeStringSet(preset.modifiers.map { it.name }.toSet())).append(',')
             append("\"hotColor\":").append(preset.hotColor?.let { "\"${it.name}\"" } ?: "null").append(',')
-            append("\"totalRounds\":").append(preset.totalRounds?.toString() ?: "null")
+            append("\"totalRounds\":").append(preset.totalRounds?.toString() ?: "null").append(',')
+            append("\"mutVariant\":\"").append(preset.mutationLabVariant.name).append("\",")
+            append("\"questSub\":").append(preset.soloQuestSubModeId?.let { "\"${escapeJson(it)}\"" } ?: "null").append(',')
+            append("\"energized\":").append(encodeStringSet(preset.energizedColors.map { it.name }.toSet())).append(',')
+            append("\"extraX\":").append(preset.extraMoveMinMatch)
             append('}')
         }
         append(']')
@@ -152,7 +160,10 @@ object CalibrationJsonCodec {
             append("\"energized\":").append(encodeStringSet(setup.energizedColors.map { it.name }.toSet())).append(',')
             append("\"extraX\":").append(setup.extraMoveMinMatch).append(',')
             append("\"mutVariant\":\"").append(setup.mutationLabVariant.name).append("\",")
-            append("\"questSub\":").append(setup.soloQuestSubModeId?.let { "\"${escapeJson(it)}\"" } ?: "null")
+            append("\"questSub\":").append(setup.soloQuestSubModeId?.let { "\"${escapeJson(it)}\"" } ?: "null").append(',')
+            append("\"targetCol\":").append(setup.activeTargetColumn?.toString() ?: "null").append(',')
+            append("\"mutations\":").append(encodeStringSet(setup.activeMutations.map { it.name }.toSet())).append(',')
+            append("\"totalRounds\":").append(setup.totalRounds?.toString() ?: "null")
             append('}')
         }
     }
@@ -216,6 +227,7 @@ object CalibrationJsonCodec {
         append("\"exp\":").append(ks.enableOpponentExpectimax).append(',')
         append("\"timing\":").append(ks.enableTimingAdvisor).append(',')
         append("\"spec\":").append(ks.enableSpecialDetector).append(',')
+        append("\"specXCheck\":").append(ks.enableSpecialCrossCheck).append(',')
         append("\"autoHide\":").append(ks.enableAutoHideNonGame).append(',')
         append("\"hapticTurn\":").append(ks.enableHapticTurnAlert).append(',')
         append("\"autoFlashTimer\":").append(ks.autoFlashOnTimerMode).append(',')
@@ -322,6 +334,7 @@ object CalibrationJsonCodec {
                 enableOpponentExpectimax = (ksMap["exp"] as? Boolean) ?: true,
                 enableTimingAdvisor = (ksMap["timing"] as? Boolean) ?: true,
                 enableSpecialDetector = (ksMap["spec"] as? Boolean) ?: true,
+                enableSpecialCrossCheck = (ksMap["specXCheck"] as? Boolean) ?: true,
                 enableAutoHideNonGame = (ksMap["autoHide"] as? Boolean) ?: true,
                 enableHapticTurnAlert = (ksMap["hapticTurn"] as? Boolean) ?: false,
                 autoFlashOnTimerMode = (ksMap["autoFlashTimer"] as? Boolean) ?: true,
@@ -392,6 +405,14 @@ object CalibrationJsonCodec {
                 PieceColor.entries.firstOrNull { it.name == name }
             }
             val totalRounds = (map["totalRounds"] as? Number)?.toInt()?.coerceIn(1, 20)
+            val mutVariant = (map["mutVariant"] as? String)?.let { name ->
+                MutationLabVariant.entries.firstOrNull { it.name == name }
+            } ?: MutationLabVariant.SOLO
+            val questSub = (map["questSub"] as? String)?.takeIf { it.isNotBlank() }
+            val energized = decodeStringSet(map["energized"]).mapNotNull { name ->
+                PieceColor.entries.firstOrNull { it.name == name }
+            }.take(2).toSet()
+            val extraX = ((map["extraX"] as? Number)?.toInt() ?: 4).coerceIn(3, 6)
             out += QuickPreset(
                 id = id,
                 label = label,
@@ -402,7 +423,11 @@ object CalibrationJsonCodec {
                 gridDim = dim,
                 modifiers = modifiers,
                 hotColor = hotColor,
-                totalRounds = totalRounds
+                totalRounds = totalRounds,
+                mutationLabVariant = mutVariant,
+                soloQuestSubModeId = questSub,
+                energizedColors = energized,
+                extraMoveMinMatch = extraX
             )
         }
         return out
@@ -416,10 +441,15 @@ object CalibrationJsonCodec {
         val hot = (raw["hotColor"] as? String)?.let { n -> PieceColor.entries.firstOrNull { it.name == n } }
         val energized = decodeStringSet(raw["energized"]).mapNotNull { n ->
             PieceColor.entries.firstOrNull { it.name == n }
-        }.toSet()
+        }.take(2).toSet()
         val variant = (raw["mutVariant"] as? String)?.let { n ->
             MutationLabVariant.entries.firstOrNull { it.name == n }
         } ?: MutationLabVariant.SOLO
+        val targetCol = (raw["targetCol"] as? Number)?.toInt()?.takeIf { it in 0..8 }
+        val mutations = decodeStringSet(raw["mutations"]).mapNotNull { n ->
+            PermanentMutation.entries.firstOrNull { it.name == n }
+        }.toSet()
+        val totalRounds = (raw["totalRounds"] as? Number)?.toInt()?.coerceIn(1, 20)
         return LastSetupSnapshot(
             officialModeId = modeId,
             modifiers = mods,
@@ -430,7 +460,10 @@ object CalibrationJsonCodec {
             energizedColors = energized,
             extraMoveMinMatch = ((raw["extraX"] as? Number)?.toInt() ?: 4).coerceIn(3, 6),
             mutationLabVariant = variant,
-            soloQuestSubModeId = raw["questSub"] as? String
+            soloQuestSubModeId = raw["questSub"] as? String,
+            activeTargetColumn = targetCol,
+            activeMutations = mutations,
+            totalRounds = totalRounds
         )
     }
 
@@ -797,15 +830,30 @@ class CalibrationStore(context: Context) {
 
             val cleanLastSetup = snapshot.lastSetupSnapshot?.let { setup ->
                 val (modeId, mc) = normalizeModeId(setup.officialModeId)
-                val (subId, sc) = setup.soloQuestSubModeId?.let { normalizeModeId(it) } ?: (null to false)
+                val entry = OfficialModeCatalog.findById(modeId)
+                val (subId, sc) = if (modeId == "solo_quest") {
+                    setup.soloQuestSubModeId?.let { normalizeModeId(it) } ?: (null to false)
+                } else {
+                    null to (setup.soloQuestSubModeId != null)
+                }
                 val (bId, bc) = normalizeBoosterId(setup.boosterId)
                 val (p1, p1c) = normalizePerkId(setup.perk1Id)
                 val (p2, p2c) = normalizePerkId(setup.perk2Id)
-                val cleanMods = setup.modifiers.filter { mod ->
-                    val ok = OfficialModifierCatalog.findById(mod) != null
-                    if (!ok) changes++
-                    ok
-                }.toSet()
+                val cleanMods = sanitizeModifierSet(setup.modifiers, entry?.overlappingModifierId)
+                if (cleanMods != setup.modifiers) changes++
+                val palSize = when {
+                    ModifierId.SEVEN_COLORS in cleanMods -> 7
+                    ModifierId.FIVE_COLORS in cleanMods || entry?.overlappingModifierId == ModifierId.FIVE_COLORS -> 5
+                    else -> 6
+                }
+                val validPalette = PieceColor.defaultForSize(palSize).toSet()
+                val cleanHot = setup.hotColor?.takeIf { it in validPalette }
+                if (cleanHot != setup.hotColor) changes++
+                val cleanEnergized = setup.energizedColors.filter { it in validPalette }.take(2).toSet()
+                if (cleanEnergized != setup.energizedColors) changes++
+                val maxCols = if (ModifierId.SUPER_SIZED in cleanMods || modeId == "super_sized") 9 else 7
+                val cleanCol = setup.activeTargetColumn?.takeIf { it in 0 until maxCols }
+                if (cleanCol != setup.activeTargetColumn) changes++
                 if (mc) changes++
                 if (sc) changes++
                 if (bc) changes++
@@ -817,24 +865,34 @@ class CalibrationStore(context: Context) {
                     boosterId = bId,
                     perk1Id = p1,
                     perk2Id = p2,
-                    modifiers = cleanMods
+                    modifiers = cleanMods,
+                    hotColor = cleanHot,
+                    energizedColors = cleanEnergized,
+                    activeTargetColumn = cleanCol
                 )
             }
 
             val cleanPresets = snapshot.quickPresets.map { preset ->
                 val (modeId, mc) = normalizeModeId(preset.officialModeId)
+                val entry = OfficialModeCatalog.findById(modeId)
+                val (subId, sc) = preset.soloQuestSubModeId?.let { normalizeModeId(it) } ?: (null to false)
                 val (bId, bc) = normalizeBoosterId(preset.boosterId)
                 val (p1, p1c) = normalizePerkId(preset.perk1Id)
                 val (p2, p2c) = normalizePerkId(preset.perk2Id)
+                val cleanMods = sanitizeModifierSet(preset.modifiers, entry?.overlappingModifierId)
+                if (cleanMods != preset.modifiers) changes++
                 if (mc) changes++
+                if (sc) changes++
                 if (bc) changes++
                 if (p1c) changes++
                 if (p2c) changes++
                 preset.copy(
                     officialModeId = modeId,
+                    soloQuestSubModeId = subId,
                     boosterId = bId,
                     perk1Id = p1,
-                    perk2Id = p2
+                    perk2Id = p2,
+                    modifiers = cleanMods
                 )
             }
 
@@ -844,6 +902,26 @@ class CalibrationStore(context: Context) {
                 quickPresets = cleanPresets
             )
             return result to changes
+        }
+
+        private fun sanitizeModifierSet(
+            modifiers: Set<ModifierId>,
+            overlappingModeModifier: ModifierId?
+        ): Set<ModifierId> {
+            val out = LinkedHashSet<ModifierId>()
+            for (mod in modifiers) {
+                if (mod == overlappingModeModifier) continue
+                val entry = OfficialModifierCatalog.findById(mod) ?: continue
+                if (entry.conflictGroup != ModifierConflictGroup.NONE) {
+                    out.removeAll { existing ->
+                        OfficialModifierCatalog.findById(existing)?.conflictGroup == entry.conflictGroup
+                    }
+                }
+                if (out.size < 3) {
+                    out.add(mod)
+                }
+            }
+            return out
         }
     }
 }

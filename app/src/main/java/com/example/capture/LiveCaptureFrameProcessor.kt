@@ -91,8 +91,8 @@ internal fun shouldApplyShimmerGrace(
     hasRecommendations: Boolean
 ): Boolean {
     if (decision.isStable || decision.isLikelySwap || decision.profileFlipped) return false
-    if (decision.structuralDiff > BoardStabilityThresholds.SHIMMER_DIFF_TOLERANCE) return false
-    if (decision.unknownJump >= BoardStabilityThresholds.MAX_SHIMMER_UNKNOWN_JUMP) return false
+    if (decision.structuralDiff > 1) return false
+    if (decision.unknownJump >= 0.05f) return false
     return boardUnstableGraceStreak < 2 &&
         !isNonGameHidden &&
         !isOpponentTurn &&
@@ -148,6 +148,7 @@ internal class LiveCaptureFrameProcessor(
     private var lastOnlineCalibratedSig: Long? = null
     private var lastStaticHeartbeatMs: Long = 0L
     private var pendingTurnOutcome: PendingTurnOutcomeRecord? = null
+    private var cachedOptInDatasetLogging: Boolean = false
 
     fun initFromSnapshot(snap: CalibrationSnapshot, initialRoi: NormalizedRoi) {
         roiTracker.reset(initialRoi)
@@ -156,6 +157,7 @@ internal class LiveCaptureFrameProcessor(
         }
         lastObservedAutoTrack = snap.autoTrackRoiEnabled
         lastObservedManualRoi = if (!snap.autoTrackRoiEnabled) initialRoi else null
+        cachedOptInDatasetLogging = snap.optInLocalDatasetLogging
         onlineCalibrator.loadFrom(
             normal = snap.normalPrototypes,
             assist = snap.assistPrototypes,
@@ -175,6 +177,7 @@ internal class LiveCaptureFrameProcessor(
         lastEvaluatedBoardSig = null
         lastOnlineCalibratedSig = null
         pendingTurnOutcome = null
+        LiveCaptureSessionBus.updateState { it.copy(physicsAuditStats = LivePhysicsAuditStats()) }
         stabilityTracker.reset()
         recStabilizer.reset()
         refillTracker.reset()
@@ -191,7 +194,7 @@ internal class LiveCaptureFrameProcessor(
         lastEvaluatedBoardSig = null
         lastOnlineCalibratedSig = null
         pendingTurnOutcome = null
-        stabilityTracker.reset()
+        stabilityTracker.reset(resetProfile = false)
         recStabilizer.reset()
         temporalLabEma.reset()
     }
@@ -211,6 +214,7 @@ internal class LiveCaptureFrameProcessor(
         lastEvaluatedBoardSig = null
         lastOnlineCalibratedSig = null
         pendingTurnOutcome = null
+        LiveCaptureSessionBus.updateState { it.copy(physicsAuditStats = LivePhysicsAuditStats()) }
         stabilityTracker.reset()
         recStabilizer.reset()
         refillTracker.reset()
@@ -248,6 +252,7 @@ internal class LiveCaptureFrameProcessor(
         if (cfg.calibrationVersion != lastCalibrationVersion) {
             lastCalibrationVersion = cfg.calibrationVersion
             val snap = store.load()
+            cachedOptInDatasetLogging = snap.optInLocalDatasetLogging
             onlineCalibrator.loadFrom(
                 normal = snap.normalPrototypes,
                 assist = snap.assistPrototypes,
@@ -434,6 +439,8 @@ internal class LiveCaptureFrameProcessor(
                 lastCalibrateTimeMs = 0L
                 lastFrameDigest = 0L
                 lastEvaluatedBoardSig = null
+                lastOnlineCalibratedSig = null
+                pendingTurnOutcome = null
                 return
             }
         } else if (forceRecal) {
@@ -499,7 +506,8 @@ internal class LiveCaptureFrameProcessor(
             detectMushrooms = hudPass.strategy.mushroomsEnabled || cfg.params.isMushrooms(),
             excludeRects = boardExcludes,
             enableFrozenFeudDetection = hudPass.strategy.frozenFeudEnabled,
-            temporalEma = temporalLabEma
+            temporalEma = temporalLabEma,
+            enableSpecialCrossCheck = cfg.killSwitch.enableSpecialCrossCheck
         )
         lastUnknownRatio = analysis.board.unknownRatio()
         hudCoordinator.lastObservedBoardColors = analysis.observedDistinctColors.takeIf { it in 5..7 }
@@ -584,13 +592,15 @@ internal class LiveCaptureFrameProcessor(
             currentScore = curParams.currentScore,
             boosterReady = st.loadoutDetection?.boosterReady ?: curParams.isBoosterReady,
             nowMs = nowMs,
-            stabilizingReason = decision.reason
+            stabilizingReason = decision.reason,
+            currentRound = curParams.currentRound
         )
         if (readySnap.isNewMatchDetected) {
             hudCoordinator.onNewMatchDetected()
             refillTracker.reset()
             temporalLabEma.reset()
             pendingTurnOutcome = null
+            LiveCaptureSessionBus.updateState { it.copy(physicsAuditStats = LivePhysicsAuditStats()) }
         }
         readySnap.pendingHapticCue?.let { cue ->
             if (cfg.killSwitch.enableHapticTurnAlert) onHapticCue(cue)
@@ -634,6 +644,10 @@ internal class LiveCaptureFrameProcessor(
                     matchLockPhase = hudCoordinator.currentLockPhase(),
                     lastCapturedBoard = analysis.board,
                     lastAnalysisDetails = analysis.cellDetails,
+                    effectiveParams = it.effectiveParams.copy(
+                        boosterActivationsThisTurn = readySnap.boosterActivationsThisTurn,
+                        boosterActivationsThisRound = readySnap.boosterActivationsThisRound
+                    ),
                     recommendations = if (shouldClear) emptyList() else it.recommendations,
                     primaryRecommendation = if (shouldClear) null else it.primaryRecommendation,
                     selectedRecommendationRank = if (shouldClear) 1 else it.selectedRecommendationRank,
@@ -642,6 +656,17 @@ internal class LiveCaptureFrameProcessor(
                 )
             }
             if (!forceInstantEval) return
+        } else if (readySnap.boosterActivationsThisTurn != curParams.boosterActivationsThisTurn ||
+            readySnap.boosterActivationsThisRound != curParams.boosterActivationsThisRound
+        ) {
+            LiveCaptureSessionBus.updateState {
+                it.copy(
+                    effectiveParams = it.effectiveParams.copy(
+                        boosterActivationsThisTurn = readySnap.boosterActivationsThisTurn,
+                        boosterActivationsThisRound = readySnap.boosterActivationsThisRound
+                    )
+                )
+            }
         }
 
         val freshState = LiveCaptureSessionBus.state.value
@@ -652,7 +677,7 @@ internal class LiveCaptureFrameProcessor(
             if (transitionOccurred) {
                 hudCoordinator.triggerTransitionOcrBurst(nowMs)
             }
-            val diffAudit = if (transitionOccurred && pending != null && pending.swap != null) {
+            val diffAudit = if (transitionOccurred && pending.swap != null) {
                 PhysicsDiffValidator.auditTransition(
                     preBoard = pending.board,
                     recommendedSwap = pending.swap,
@@ -663,35 +688,51 @@ internal class LiveCaptureFrameProcessor(
                 )
             } else null
 
-            if (transitionOccurred &&
-                pending != null &&
-                ds != null &&
-                store.load().optInLocalDatasetLogging
-            ) {
-                val deltaScore = freshState.effectiveParams.currentScore - pending.baselineScore
-                if (deltaScore in 1..20_000) {
-                    ds.recordTurnOutcome(
-                        sample = TurnOutcomeSample(
-                            timestampMs = nowMs,
-                            mode = pending.mode,
-                            officialModeId = pending.officialModeId,
-                            modifiers = pending.modifiers,
-                            rows = pending.board.rows,
-                            cols = pending.board.cols,
-                            paletteSize = pending.paletteSize,
-                            preBoardTokens = pending.board.toCompactTokenRows(),
-                            recommendedSwap = pending.swap,
-                            expectedDirectPoints = pending.expectedDirectPoints,
-                            expectedEv = pending.expectedEv,
-                            expectedP25 = pending.expectedP25,
-                            expectedP90 = pending.expectedP90,
-                            predictedDeadRisk = pending.predictedDeadRisk,
-                            predictedExtraCascadeProb = pending.predictedExtraCascadeProb,
-                            observedScoreDelta = deltaScore,
-                            observedPostBoardTokens = analysis.board.toCompactTokenRows()
-                        ),
-                        optInEnabled = true
+            if (diffAudit != null && !isStopHandled()) {
+                val flagged = (diffAudit.flaggedFalseBlockers + diffAudit.flaggedFalseSpecials).distinct()
+                LiveCaptureSessionBus.updateState { cur ->
+                    if (!cur.isServiceRunning) return@updateState cur
+                    val prev = cur.physicsAuditStats
+                    cur.copy(
+                        physicsAuditStats = prev.copy(
+                            consistentCount = prev.consistentCount + if (diffAudit.isPhysicsConsistent) 1 else 0,
+                            mismatchCount = prev.mismatchCount + if (diffAudit.isPhysicsConsistent) 0 else 1,
+                            lastPrecision = diffAudit.matchPrecision,
+                            flaggedCoords = flagged,
+                            totalFlaggedFalseBlockers = prev.totalFlaggedFalseBlockers + diffAudit.flaggedFalseBlockers.size,
+                            totalFlaggedFalseSpecials = prev.totalFlaggedFalseSpecials + diffAudit.flaggedFalseSpecials.size
+                        )
                     )
+                }
+            }
+
+            if (transitionOccurred) {
+                if (ds != null && cachedOptInDatasetLogging) {
+                    val deltaScore = freshState.effectiveParams.currentScore - pending.baselineScore
+                    if (deltaScore in 1..20_000) {
+                        ds.recordTurnOutcome(
+                            sample = TurnOutcomeSample(
+                                timestampMs = nowMs,
+                                mode = pending.mode,
+                                officialModeId = pending.officialModeId,
+                                modifiers = pending.modifiers,
+                                rows = pending.board.rows,
+                                cols = pending.board.cols,
+                                paletteSize = pending.paletteSize,
+                                preBoardTokens = pending.board.toCompactTokenRows(),
+                                recommendedSwap = pending.swap,
+                                expectedDirectPoints = pending.expectedDirectPoints,
+                                expectedEv = pending.expectedEv,
+                                expectedP25 = pending.expectedP25,
+                                expectedP90 = pending.expectedP90,
+                                predictedDeadRisk = pending.predictedDeadRisk,
+                                predictedExtraCascadeProb = pending.predictedExtraCascadeProb,
+                                observedScoreDelta = deltaScore,
+                                observedPostBoardTokens = analysis.board.toCompactTokenRows()
+                            ),
+                            optInEnabled = true
+                        )
+                    }
                 }
                 pendingTurnOutcome = null
             }
@@ -717,7 +758,7 @@ internal class LiveCaptureFrameProcessor(
                 strategy = hudPass.strategy,
                 profileKind = decision.profileToUse.name
             )
-            if (transitionOccurred && pending != null && (diffAudit?.isReliableForLearning != false)) {
+            if (transitionOccurred && (diffAudit?.isReliableForLearning != false)) {
                 refillTracker.observeBoardTransition(
                     preBoard = pending.board,
                     recommendedSwap = pending.swap,
@@ -731,6 +772,20 @@ internal class LiveCaptureFrameProcessor(
                 )
             }
         }
+        // Publish the captured board snapshot before running the engine so stale mid-eval races compare against the live frame.
+        LiveCaptureSessionBus.updateState {
+            if (!it.isServiceRunning) return@updateState it
+            it.copy(
+                activeProfile = decision.profileToUse,
+                lastCapturedBoard = analysis.board,
+                lastAnalysisDetails = analysis.cellDetails,
+                effectiveParams = it.effectiveParams.copy(
+                    boosterActivationsThisTurn = readySnap.boosterActivationsThisTurn
+                ),
+                isNonGameHidden = visSnap.isNonGameHidden,
+                forceRecalcTrigger = if (it.forceRecalcTrigger == st.forceRecalcTrigger) 0L else it.forceRecalcTrigger
+            )
+        }
         val effectiveKillSwitch = resolveEffectiveKillSwitch(cfg, freshState)
         val eval = RecommendationEngineV2.evaluate(
             board = analysis.board,
@@ -741,12 +796,11 @@ internal class LiveCaptureFrameProcessor(
             refillDistribution = refillTracker.current(),
             boosterHysteresis = freshState.boosterTargetHysteresis
         )
+        // Always track pending transition in memory so live PhysicsDiffValidator runs even when dataset logging is off.
         if (eval is EvaluationResult.Recommendations &&
             eval.moves.isNotEmpty() &&
             !hardBlocked &&
-            lastUnknownRatio <= 0.15f &&
-            ds != null &&
-            store.load().optInLocalDatasetLogging
+            lastUnknownRatio <= 0.15f
         ) {
             val top = eval.moves.first()
             pendingTurnOutcome = PendingTurnOutcomeRecord(
@@ -764,19 +818,6 @@ internal class LiveCaptureFrameProcessor(
                 expectedP90 = top.pointsP90,
                 predictedDeadRisk = top.deadBoardRisk,
                 predictedExtraCascadeProb = top.extraCascadeProbability
-            )
-        }
-
-        LiveCaptureSessionBus.updateState {
-            it.copy(
-                activeProfile = decision.profileToUse,
-                lastCapturedBoard = analysis.board,
-                lastAnalysisDetails = analysis.cellDetails,
-                effectiveParams = it.effectiveParams.copy(
-                    boosterActivationsThisTurn = readySnap.boosterActivationsThisTurn
-                ),
-                isNonGameHidden = visSnap.isNonGameHidden,
-                forceRecalcTrigger = if (it.forceRecalcTrigger == st.forceRecalcTrigger) 0L else it.forceRecalcTrigger
             )
         }
         applyEvaluation(boardStructuralSig, eval)
@@ -1041,9 +1082,25 @@ internal fun computeFrameDigestKey(
     digest = digest * 31L + (if (ks.enableOpponentExpectimax) 1L else 0L)
     digest = digest * 31L + (if (ks.enableTimingAdvisor) 1L else 0L)
     digest = digest * 31L + (if (ks.enableSpecialDetector) 1L else 0L)
+    digest = digest * 31L + (if (ks.enableSpecialCrossCheck) 1L else 0L)
     digest = digest * 31L + (if (ks.autoFlashOnTimerMode) 1L else 0L)
     digest = digest * 31L + ks.speedPreset.ordinal
+    digest = digest * 31L + (cfg.params.selectedOfficialModeId?.hashCode() ?: 0)
+    digest = digest * 31L + cfg.params.activeModifiers.hashCode()
+    digest = digest * 31L + (cfg.params.hotColor?.ordinal ?: -1)
+    digest = digest * 31L + cfg.params.mutationLabVariant.ordinal
+    digest = digest * 31L + (cfg.params.soloQuestSubModeId?.hashCode() ?: 0)
+    digest = digest * 31L + cfg.params.extraMoveMinMatch
+    digest = digest * 31L + (cfg.params.activeTargetColumn ?: -1)
+    digest = digest * 31L + cfg.params.energizedColors.hashCode()
     val ep = st.effectiveParams
+    digest = digest * 31L + (ep.selectedOfficialModeId?.hashCode() ?: 0)
+    digest = digest * 31L + ep.mutationLabVariant.ordinal
+    digest = digest * 31L + (ep.soloQuestSubModeId?.hashCode() ?: 0)
+    digest = digest * 31L + ep.extraMoveMinMatch
+    digest = digest * 31L + (ep.activeTargetColumn ?: -1)
+    digest = digest * 31L + ep.energizedColors.hashCode()
+    digest = digest * 31L + (if (ep.inPartyGreenZone) 1L else 0L)
     digest = digest * 31L + (ep.activeBoosterId?.hashCode() ?: 0)
     digest = digest * 31L + (if (ep.activeBoosterIsPowerUp) 1L else 0L)
     digest = digest * 31L + (if (ep.isBoosterReady) 1L else 0L)

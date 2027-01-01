@@ -110,7 +110,8 @@ sealed interface CellContent {
         val baseColor: PieceColor? = null,
         val blocker: BlockerState = BlockerState(),
         val confidence: Float = 1f,
-        val belief: CellBelief? = null
+        val belief: CellBelief? = null,
+        val uncertainKind: Boolean = false
     ) : CellContent
 
     data object Empty : CellContent

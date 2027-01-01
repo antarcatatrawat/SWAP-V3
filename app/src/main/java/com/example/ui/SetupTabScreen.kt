@@ -74,10 +74,20 @@ fun SetupTabScreen(
             }
         )
 
+        val activeDim = if (
+            com.example.model.ModifierId.SUPER_SIZED in state.params.activeModifiers ||
+            state.params.selectedOfficialModeId == "super_sized"
+        ) state.calibration.superSizedGridSize.coerceIn(8, 9) else 7
         QuickPresetsCard(
             presets = state.calibration.quickPresets,
             activeModeId = state.params.selectedOfficialModeId,
             activeBoosterId = state.params.activeBoosterId,
+            activePerkIds = state.params.selectedPerkIds,
+            activeModifiers = state.params.activeModifiers,
+            activeGridDim = activeDim,
+            activeHotColor = state.params.hotColor,
+            activeMutationVariant = state.params.mutationLabVariant,
+            activeSoloQuestSubModeId = state.params.soloQuestSubModeId,
             onApplyPreset = { viewModel.applyQuickPreset(it) },
             onSaveCurrentPreset = { viewModel.saveCurrentAsQuickPreset(it) },
             onDeletePreset = { viewModel.deleteQuickPreset(it) }

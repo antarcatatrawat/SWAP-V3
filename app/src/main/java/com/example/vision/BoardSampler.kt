@@ -167,7 +167,8 @@ object BoardSampler {
         enableFrozenFeudDetection: Boolean = false,
         enableAdaptiveLab: Boolean = true,
         temporalEma: TemporalLabEma? = null,
-        colorVarianceScales: Map<PieceColor, Float>? = null
+        colorVarianceScales: Map<PieceColor, Float>? = null,
+        enableSpecialCrossCheck: Boolean? = null
     ): BoardAnalysisResult {
         if (imageWidth <= 0 || imageHeight <= 0 || rows <= 0 || cols <= 0 || argbPixels.size < imageWidth * imageHeight) {
             val safeRows = maxOf(1, rows)
@@ -389,14 +390,21 @@ object BoardSampler {
                         detectMushrooms = detectMushrooms,
                         excludeBounds = exBounds,
                         enableFrozenFeudDetection = enableFrozenFeudDetection,
-                        isColorBlindAssist = (profile == ColorProfileKind.ASSIST)
+                        isColorBlindAssist = (profile == ColorProfileKind.ASSIST),
+                        enableCrossCheckOverride = enableSpecialCrossCheck
                     )
                 } else {
                     TileClassificationResult(SpecialDetection(null, 0f))
                 }
                 val special = if (enableSpecialDetector) tileResult.special else SpecialDetection(null, 0f)
                 val blocker = tileResult.blocker
-                val adjustedConf = if (tileResult.blockerUncertain) (finalConf * 0.85f) else finalConf
+                val tileUncertain = tileResult.blockerUncertain || tileResult.specialUncertain
+                val adjustedConf = when {
+                    tileResult.blockerUncertain && tileResult.specialUncertain -> finalConf * 0.80f
+                    tileResult.blockerUncertain -> finalConf * 0.85f
+                    tileResult.specialUncertain -> finalConf * 0.88f
+                    else -> finalConf
+                }
                 val baseColorBelief = if (patch.color != null && patch.color == agreedColor && patch.confidence > ring.confidence) {
                     patch.belief
                 } else {
@@ -413,12 +421,14 @@ object BoardSampler {
 
                 val content = when {
                     special.type != null && special.confidence >= 0.72f -> {
+                        val spConf = if (tileUncertain) special.confidence * 0.88f else special.confidence
                         CellContent.SpecialPiece(
                             type = special.type,
                             baseColor = agreedColor,
                             blocker = blocker,
-                            confidence = if (tileResult.blockerUncertain) special.confidence * 0.90f else special.confidence,
-                            belief = cellBelief
+                            confidence = spConf,
+                            belief = cellBelief,
+                            uncertainKind = tileUncertain
                         )
                     }
                     agreedColor != null -> {
@@ -431,7 +441,7 @@ object BoardSampler {
                             color = agreedColor,
                             blocker = blocker,
                             confidence = adjustedConf,
-                            uncertainKind = tileResult.blockerUncertain ||
+                            uncertainKind = tileUncertain ||
                                 centerDisagreement ||
                                 adjustedConf < effectiveUncertainThreshold ||
                                 finalMargin < 0.06f,
