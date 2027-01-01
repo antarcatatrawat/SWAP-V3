@@ -38,8 +38,8 @@ class RoiTracker(
 ) {
     private var committedRoi: NormalizedRoi = initialRoi.clamped()
     private var lastPersistedRoi: NormalizedRoi = initialRoi.clamped()
-    private var committedRows: Int = initialRows.coerceIn(5, 9)
-    private var committedCols: Int = initialCols.coerceIn(5, 9)
+    private var committedRows: Int = initialRows.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
+    private var committedCols: Int = initialCols.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
     private var status: RoiTrackingStatus = RoiTrackingStatus.SEARCHING
     private var lastConfidence: Int = 0
     private var pendingRoi: NormalizedRoi? = null
@@ -54,8 +54,8 @@ class RoiTracker(
     fun syncManualRoi(roi: NormalizedRoi, rows: Int = committedRows, cols: Int = committedCols) {
         committedRoi = roi.clamped()
         lastPersistedRoi = committedRoi
-        committedRows = rows.coerceIn(5, 9)
-        committedCols = cols.coerceIn(5, 9)
+        committedRows = rows.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
+        committedCols = cols.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
         pendingRoi = null
         pendingStreak = 0
         missStreak = 0
@@ -80,8 +80,8 @@ class RoiTracker(
         expectedRows: Int? = null,
         expectedCols: Int? = null
     ): RoiTrackingDecision {
-        val targetR = expectedRows?.coerceIn(7, 9)
-        val targetC = expectedCols?.coerceIn(7, 9)
+        val targetR = expectedRows?.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
+        val targetC = expectedCols?.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
         if (targetR != null && targetC != null) {
             committedRows = targetR
             committedCols = targetC
@@ -179,8 +179,8 @@ class RoiTracker(
         // Case 2: Already locked with small drift -> smooth EMA adjustment
         if ((status == RoiTrackingStatus.LOCKED || status == RoiTrackingStatus.HOLDING) && delta <= 0.055f) {
             committedRoi = committedRoi.lerpTo(candidateRoi, 0.42f)
-            committedRows = targetR ?: result.estimatedRows.coerceIn(7, 9)
-            committedCols = targetC ?: result.estimatedCols.coerceIn(7, 9)
+            committedRows = targetR ?: result.estimatedRows.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
+            committedCols = targetC ?: result.estimatedCols.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
             lastConfidence = result.confidence
             status = RoiTrackingStatus.LOCKED
             pendingRoi = null
@@ -224,13 +224,13 @@ class RoiTracker(
         if (prevPending != null && AutoBoardCalibrator.isRoughlyConsistent(prevPending, candidateRoi, tol = 0.045f)) {
             pendingStreak++
             pendingRoi = prevPending.lerpTo(candidateRoi, 0.55f)
-            pendingRows = targetR ?: result.estimatedRows.coerceIn(7, 9)
-            pendingCols = targetC ?: result.estimatedCols.coerceIn(7, 9)
+            pendingRows = targetR ?: result.estimatedRows.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
+            pendingCols = targetC ?: result.estimatedCols.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
             pendingConfidence = maxOf(pendingConfidence, result.confidence)
         } else {
             pendingRoi = candidateRoi
-            pendingRows = targetR ?: result.estimatedRows.coerceIn(7, 9)
-            pendingCols = targetC ?: result.estimatedCols.coerceIn(7, 9)
+            pendingRows = targetR ?: result.estimatedRows.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
+            pendingCols = targetC ?: result.estimatedCols.coerceIn(MIN_GRID_DIM, MAX_GRID_DIM)
             pendingConfidence = result.confidence
             pendingStreak = 1
         }
@@ -285,5 +285,10 @@ class RoiTracker(
         } else {
             false
         }
+    }
+
+    companion object {
+        const val MIN_GRID_DIM = 6
+        const val MAX_GRID_DIM = 9
     }
 }

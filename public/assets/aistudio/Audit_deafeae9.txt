@@ -1,0 +1,61 @@
+1. Build, Signing, & Konfigurasi Proyek (Masalah Terbesar untuk Build Ulang)
+•
+Keystore yang direferensikan Gradle tidak ada di repo: app/build.gradle.kts mengonfigurasi signingConfigs debugConfig ke ${rootDir}/debug.keystore dan release ke ${rootDir}/my-upload-key.jks (atau env var KEYSTORE_PATH). Kedua file tidak ada di repositori (.gitignore baris 18 justru mengabaikan debug.keystore), padahal README.md mengklaim debug.keystore disertakan. Build debug dari clone baru gagal sampai keystore dibuat manual.
+•
+Konfigurasi SDK 37 & plugin toolchain gagal resolved di lingkungan standar:
+•
+app/build.gradle.kts memakai compileSdk 37 dan targetSdk = 37 (serta AGP 9.1.1 / Kotlin 2.4.21 / Compose BOM 2026.06.01 di libs.versions.toml), sementara SDK yang terpasang di environment hanya sampai android-36 (android-34, android-35, android-36) dan robolectric.properties sendiri masih mem-pin sdk=36.
+•
+Menjalankan ./gradlew testDebugUnitTest --console=plain --no-daemon langsung gagal dalam 7 detik pada settings.gradle.kts karena org.gradle.toolchains.foojay-resolver-convention:1.0.0 tidak dapat di-resolve.
+•
+Kontradiksi metadata & sisa template: metadata.json masih mendeklarasikan "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"] walaupun aplikasi 100% offline dan AndroidManifest.xml sudah menghapus INTERNET dan ACCESS_NETWORK_STATE. Selain itu namespace di app/build.gradle.kts masih "com.example" dan tema di themes.xml masih Theme.MyApplication.
+•
+Tidak ada pipeline CI/CD: Direktori .github/ (workflow build/lint/test otomatis) belum ada.
+
+2. Bug Runtime, MediaProjection, & Overlay yang Tersisa
+•
+Promosi foreground MediaProjection pada Android 14+ tidak diulang setelah token didapat: MainActivity menjalankan service lewat ContextCompat.startForegroundService. Di LiveCaptureService.onStartCommand, startForegroundNotification() dipanggil sebelum mpManager.getMediaProjection(...); SecurityException hanya ditangkap dengan Log.w dan startForegroundNotification() tidak pernah dipanggil ulang setelah projection diperoleh di baris 212. Pada Android 14+ (wajib punya MediaProjection aktif sebelum startForeground bertipe mediaProjection), kondisi ini berisiko memicu ForegroundServiceDidNotStartInTimeException.
+•
+Marker target CELL_CROSS masih menimpa tengah sel tanpa eksklusi: Berbeda dengan sorotan swap yang sudah dipindah ke tepi sel, OverlayMarkerView.drawBoosterTarget memanggil drawDiamond berisi warna emerald semi-opas (alpha = 180) tepat di pusat (cx, cy) sel dengan radius 0.24 * min(cellW, cellH) dan tidak memanggil recordPillExclude. Area itu bertumpukan dengan center patch (distNorm < 0.32f) yang disampling BoardSampler.
+•
+Ketidakcocokan koordinat pada Single-App Capture / Split-Screen: Saat LiveCaptureService menerima onCapturedContentResize, LiveCaptureOverlayCoordinator.syncDisplayBoundsOnResize memanggil OverlayMarkerView.syncDisplayBounds, yang selalu menimpa cachedFullW/cachedFullH dengan Display.getRealMetrics() (ukuran layar fisik penuh). Jika tangkapan hanya mencakup jendela aplikasi (Single App / split-screen), koordinat ROI ternormalisasi akan melenceng dari area game sebenarnya.
+•
+Inkonsistensi batas ukuran grid pada RoiTracker: RoiTracker mengizinkan 5..9 di konstruktor dan syncManualRoi (sementara AutoBoardCalibrator mengecek 6..9), tetapi RoiTracker.observe meng-clamp baris/kolom ke 7..9.
+
+3. Keterbatasan Vision, OCR, & Klasifikasi Keping
+•
+Belum ada model ML/CNN on-device untuk tile: SpecialDetector hanya memakai heuristik TemplateEdgeTileClassifier (belum ada model INT8 TFLite/LiteRT sebagaimana disebut di docstring SpecialDetector). Akurasi pada variasi skin arena, efek animasi, atau resolusi ekstrem bergantung pada ambang HSV dan tepi piksel.
+•
+8 dari 15 SpecialType tidak pernah terdeteksi secara visual: SpecialType mendefinisikan 15 tipe, tetapi TemplateEdgeTileClassifier.classifyTile hanya mengklasifikasikan 7 tipe (MUSHROOM, CROSSHAIR, LIGHTNING, BOMB, CRYSTAL, ARROW_H, ARROW_V). Delapan lainnya (LEAF, BANDIT, FIREWORK, ZAPPER, HEART, SKULL, CHEST, CANDY) tidak terdeteksi dari gambar.
+•
+Pembacaan BlockerState belum lengkap: TileClassifier.kt selalu mengembalikan counter = null (angka hitung mundur pada keping belum dibaca secara visual), sedangkan deteksi frozen dikunci khusus mode Frozen Feud dan locked/covered bersifat heuristik konservatif.
+
+4. Kesenjangan Engine Simulasi, Katalog Aturan, & Input Manual
+•
+Banyak angka aturan mode & booster masih heuristik / belum terverifikasi:
+•
+Di OfficialModeCatalog, terdapat 27 entri berstatus CatalogVerification.RESMI_PARSIAL dengan unverifiedNote yang menyatakan angka/mekanik resmi Candivore BELUM TERVERIFIKASI atau ESTIMATED (mis. radius/jumlah bom Bombs Away, nilai X Extra Moves X, tabel Hot Color, Column Score, dimensi pasti Super Sized, dll.).
+•
+Di BoosterCatalog, ke-40 booster berstatus komunitas (VERIFIED_KOMUNITAS) dan semua 40 entri masih mewarisi default soloStatus = VerificationStatus.UNKNOWN (efek rebalance di Solo Event belum dipetakan). Hal ini juga diakui oleh STATUS.md dan README.md.
+•
+Simulasi efek special belum mencakup semua jenis SpecialType: Pada CascadeSimulator.expandSingleSpecial, tipe LEAF, BANDIT, HEART, SKULL, CHEST, dan CANDY masuk ke cabang else -> Unit (tidak menyimulasikan efek aktivasi khususnya seperti pencurian energi Bandit atau penghapusan warna Heart; FIREWORK hanya disimulasikan sebagai 4 tetangga ortogonal seperti MUSHROOM; CHEST hanya memiliki cek jatuh ke tepi dan nilai dasar saat terhapus).
+•
+Panel ManualBoardPanel kurang lengkap untuk skenario kompleks: ManualBoardPanel hanya menyediakan kuas untuk 6 dari 15 SpecialType (ARROW_H, ARROW_V, BOMB, LIGHTNING, CROSSHAIR, MUSHROOM) dan tidak memiliki tombol/kuas untuk menandai BlockerState (frozen, locked, covered, counter).
+•
+QuickPreset belum menyimpan modifier & input kontekstual: QuickPreset hanya menyimpan mode, booster, dua perk, dan gridDim, tanpa modifier aktif maupun nilai kontekstual (seperti hotColor atau jumlah ronde).
+
+5. Kesenjangan Pengujian Nyata (androidTest & Data Uji)
+•
+androidTest masih kosong (hanya template): Satu-satunya file di app/src/androidTest adalah ExampleInstrumentedTest.kt (useAppContext). Belum ada instrumented test pada perangkat/emulator nyata untuk alur MediaProjection, overlay WindowManager, rotasi/resolusi beragam, UI Compose, atau ML Kit OCR on-device.
+•
+Fixture screenshot nyata tidak ada sehingga test di-skip: AutoBoardTrackingTest.realMatchMastersScreenshotDetectsExactLatticePipsAndColors mencari public/assets/aistudio/Screenshot_2026-12-30-16-04-56-611_com.funtomic.matchmasters_07f95c7d.jpg lalu memanggil Assume.assumeTrue(...). Karena file .jpg tersebut tidak ada di repo, test screenshot nyata selalu dilewati.
+•
+Benchmark menggunakan gambar sintetis & dokumentasi test usang: ReplayAccuracyBenchmarkTest menguji generator bitmap sintetis (drawRoundedCell, buildCrosshairTile), template ExampleUnitTest.kt dan ExampleRobolectricTest.kt masih dibiarkan, dan angka 171 tes di STATUS.md tertinggal dari 241 @Test yang ada di app/src/test sekarang.
+
+6. Kebersihan Kode, UI Yatim, & Lokalisasi
+•
+Kode UI yatim & dependensi tidak terpakai: SettingsSheetContent dan rute ActiveSheet.SETTINGS di MainScreen.kt tidak pernah dipanggil oleh UI mana pun karena pengaturan sudah pindah ke SettingsTabScreen (yang komentarnya di baris 226 masih menyebut sinkronisasi dengan SettingsSheetContent). Selain itu coil-compose masih ada di libs.versions.toml meski terkomentari di app/build.gradle.kts.
+•
+Belum siap multi-bahasa (i18n): Hanya ada satu strings.xml bahasa Indonesia (tanpa values-en), dan banyak label UI masih hardcoded langsung sebagai Text("...") di file-file Compose (ui/) alih-alih memakai stringResource.
+•
+Artefak audit historis ~1 MB ikut masuk repositori: Folder public/assets/aistudio/ menyimpan 5 file dokumentasi/audit lama (~1 MB total, mayoritas Match-Masters-Advisor-Source-Reference_cec708db.md) yang sudah tidak sinkron dengan kondisi kode terkini

@@ -76,7 +76,7 @@ internal class LiveCaptureOverlayCoordinator(
 
     fun syncDisplayBoundsOnResize() {
         mainHandler.post {
-            markerView?.syncDisplayBounds(screenW, screenH)
+            markerView?.syncDisplayBounds(screenW, screenH, preferCapturedBounds = true)
             val cp = controlParams
             val cv = controlView
             if (cp != null && cv != null && cv.isAttachedToWindow) {

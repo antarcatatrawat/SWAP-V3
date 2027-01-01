@@ -186,8 +186,10 @@ class LiveCaptureService : Service() {
 
         // Promote to foreground immediately before permission/consent checks so
         // ContextCompat.startForegroundService never hits ForegroundServiceDidNotStartInTimeException.
+        var fgStarted = false
         try {
             startForegroundNotification()
+            fgStarted = true
         } catch (e: SecurityException) {
             Log.w(TAG, "Promosi foreground tertunda sebelum token MediaProjection aktif: ${e.message}")
         }
@@ -215,6 +217,16 @@ class LiveCaptureService : Service() {
                 return START_NOT_STICKY
             }
             mediaProjection = projection
+            if (shouldRetryForegroundPromotion(fgStarted)) {
+                try {
+                    startForegroundNotification()
+                    fgStarted = true
+                } catch (e: Exception) {
+                    Log.e(TAG, "Promosi foreground gagal setelah token MediaProjection aktif: ${e.message}")
+                    stopSelfCleanly("Layanan tangkap layar gagal aktif di latar depan")
+                    return START_NOT_STICKY
+                }
+            }
             val thread = HandlerThread("CaptureFrameThread").apply { start() }
             captureThread = thread
             captureHandler = Handler(thread.looper)
@@ -654,5 +666,7 @@ class LiveCaptureService : Service() {
         private const val TAG = "LiveCaptureService"
         private const val NOTIF_ID = 2041
         const val ACTION_STOP = "com.aistudio.soloadvisor.kqvxmt.action.STOP_CAPTURE"
+
+        internal fun shouldRetryForegroundPromotion(fgStarted: Boolean): Boolean = !fgStarted
     }
 }

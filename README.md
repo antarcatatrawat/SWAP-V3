@@ -26,4 +26,4 @@ Pendamping strategi **offline dan baca-saja** untuk Match Masters. Aplikasi memb
 
 ## Build lokal
 
-Buka folder proyek dengan Android Studio, gunakan JDK 21 dan Android SDK, lalu jalankan konfigurasi `debug`. OCR memakai model ML Kit bundled di perangkat. `debug.keystore` yang disertakan hanya untuk signing debug; jangan gunakan untuk build release.
+Buka folder proyek dengan Android Studio, gunakan JDK 21 dan Android SDK (proyek ini memakai `compileSdk`/`targetSdk = 37` dan `foojay-resolver-convention:1.0.0`), lalu jalankan konfigurasi `debug`. Di lingkungan AI Studio, `debug.keystore`, SDK 37, dan resolver JDK sudah disediakan otomatis; untuk clone GitHub mandiri, pastikan SDK 37 (atau sesuaikan konfigurasi lokal) serta keystore debug lokal tersedia. OCR memakai model ML Kit bundled di perangkat. `debug.keystore` hanya untuk signing debug; jangan gunakan untuk build release.

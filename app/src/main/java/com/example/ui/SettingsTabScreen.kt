@@ -223,7 +223,7 @@ fun SettingsTabScreen(
             }
         }
 
-        // Super Sized Grid Size Card (synced with SettingsSheetContent)
+        // Super Sized Grid Size Card
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),

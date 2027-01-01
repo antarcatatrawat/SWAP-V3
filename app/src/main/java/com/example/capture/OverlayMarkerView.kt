@@ -121,7 +121,12 @@ class OverlayMarkerView(context: Context) : View(context) {
         thinFramePaint.strokeWidth = dp(1.6f)
     }
 
-    internal fun refreshDisplayBounds() {
+    private var useCapturedBounds: Boolean = false
+
+    internal fun refreshDisplayBounds(forcePhysical: Boolean = false) {
+        if (!forcePhysical && useCapturedBounds && cachedFullW > 0f && cachedFullH > 0f) {
+            return
+        }
         val dm = DisplayMetrics()
         val disp = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
         @Suppress("DEPRECATION")
@@ -130,11 +135,27 @@ class OverlayMarkerView(context: Context) : View(context) {
         cachedFullH = dm.heightPixels.toFloat()
     }
 
-    internal fun syncDisplayBounds(fallbackW: Int, fallbackH: Int) {
-        refreshDisplayBounds()
-        if (cachedFullW <= 0f || cachedFullH <= 0f) {
-            cachedFullW = fallbackW.coerceAtLeast(1).toFloat()
-            cachedFullH = fallbackH.coerceAtLeast(1).toFloat()
+    internal fun clearCapturedBounds() {
+        useCapturedBounds = false
+        refreshDisplayBounds(forcePhysical = true)
+        invalidate()
+    }
+
+    internal fun syncDisplayBounds(
+        fallbackW: Int,
+        fallbackH: Int,
+        preferCapturedBounds: Boolean = false
+    ) {
+        if (preferCapturedBounds && fallbackW > 0 && fallbackH > 0) {
+            useCapturedBounds = true
+            cachedFullW = fallbackW.toFloat()
+            cachedFullH = fallbackH.toFloat()
+        } else {
+            refreshDisplayBounds()
+            if (cachedFullW <= 0f || cachedFullH <= 0f) {
+                cachedFullW = fallbackW.coerceAtLeast(1).toFloat()
+                cachedFullH = fallbackH.coerceAtLeast(1).toFloat()
+            }
         }
         invalidate()
     }
@@ -151,6 +172,7 @@ class OverlayMarkerView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        useCapturedBounds = false
         pushExcludeRects(emptyList())
     }
 
@@ -607,7 +629,13 @@ class OverlayMarkerView(context: Context) : View(context) {
                 if (r != null && c != null && r in 0 until config.rows && c in 0 until config.cols) {
                     val cx = roiL + (c + 0.5f) * cellW
                     val cy = roiT + (r + 0.5f) * cellH
-                    drawDiamond(canvas, cx, cy, min(cellW, cellH) * 0.24f, emeraldStroke)
+                    // Keep diamond marker outside cell center sampling patch (distNorm < 0.32f) and exclude it from sampling.
+                    val markerR = min(cellW, cellH) * 0.11f
+                    val markerX = roiL + (c + 0.86f) * cellW
+                    val markerY = roiT + (r + 0.14f) * cellH
+                    drawDiamond(canvas, markerX, markerY, markerR, emeraldStroke)
+                    rectF.set(markerX - markerR, markerY - markerR, markerX + markerR, markerY + markerR)
+                    recordPillExclude(rectF, offX, offY, fullW, fullH)
                     labelAnchorX = cx
                     labelAnchorY = cy - cellH * 0.55f
                 }

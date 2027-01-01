@@ -334,6 +334,7 @@ fun MainScreen(
                     onSelectColor = { viewModel.setManualBrushColor(it) },
                     onSelectSpecial = { viewModel.setManualBrushSpecial(it) },
                     onSelectErase = { viewModel.setManualBrushErase() },
+                    onToggleBlocker = { viewModel.toggleManualBrushBlocker(it) },
                     onResetBoard = { viewModel.resetManualBoard() },
                     onAdjustMoves = { d ->
                         viewModel.updateParams { p ->
@@ -381,32 +382,6 @@ fun MainScreen(
                     onRequestNotifications = onRequestNotificationPermission,
                     onFallbackManual = { viewModel.openSheet(ActiveSheet.MANUAL) },
                     onFallbackScreenshot = onPickScreenshot,
-                    onClose = { viewModel.closeSheet() }
-                )
-                ActiveSheet.SETTINGS -> SettingsSheetContent(
-                    state = state,
-                    onToggleKillSwitch = { key ->
-                        viewModel.updateKillSwitch { ks ->
-                            when (key) {
-                                "mc" -> ks.copy(enableMonteCarlo = !ks.enableMonteCarlo)
-                                "beam" -> ks.copy(enableBeam2Ply = !ks.enableBeam2Ply)
-                                "exp" -> ks.copy(enableOpponentExpectimax = !ks.enableOpponentExpectimax)
-                                "timing" -> ks.copy(enableTimingAdvisor = !ks.enableTimingAdvisor)
-                                "spec" -> ks.copy(enableSpecialDetector = !ks.enableSpecialDetector)
-                                "autoHide" -> ks.copy(enableAutoHideNonGame = !ks.enableAutoHideNonGame)
-                                "haptic" -> ks.copy(enableHapticTurnAlert = !ks.enableHapticTurnAlert)
-                                "autoFlash" -> ks.copy(autoFlashOnTimerMode = !ks.autoFlashOnTimerMode)
-                                else -> ks
-                            }
-                        }
-                    },
-                    onSuperSizedGridSize = { sz -> viewModel.updateSuperSizedGridSize(sz) },
-                    onUpdateOverlayAlpha = { alpha -> viewModel.updateOverlayAppearance(markerAlpha = alpha) },
-                    onUpdateOverlayBarScale = { scale -> viewModel.updateOverlayAppearance(barScale = scale) },
-                    onToggleBoosterTargetOverlay = { enabled -> viewModel.updateOverlayAppearance(showBoosterTarget = enabled) },
-                    onResetOverlayAppearance = { viewModel.updateOverlayAppearance(markerAlpha = 0.68f, barScale = 1.0f, showBoosterTarget = true) },
-                    onResetControlPos = { viewModel.resetControlBarPosition() },
-                    onResetAllConfirmed = { viewModel.resetAllCalibration() },
                     onClose = { viewModel.closeSheet() }
                 )
                 ActiveSheet.NONE -> Unit

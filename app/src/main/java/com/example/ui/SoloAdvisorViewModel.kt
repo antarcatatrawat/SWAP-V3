@@ -59,8 +59,7 @@ enum class ActiveSheet {
     CALIBRATION,
     MANUAL,
     PAIR,
-    PERMISSIONS,
-    SETTINGS
+    PERMISSIONS
 }
 
 enum class SetupStep(val stepNumber: Int, val label: String) {
@@ -108,6 +107,7 @@ data class AdvisorUiState(
     val manualBrushColor: PieceColor = PieceColor.BLUE,
     val manualBrushSpecial: SpecialType? = null,
     val manualBrushErase: Boolean = false,
+    val manualBrushBlocker: com.example.model.BlockerState = com.example.model.BlockerState(),
     // PairRecommender state
     val pairFilterOwned: Boolean = false,
     val pairLockedBoosterId: String? = null,
@@ -838,7 +838,10 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
             boosterId = cur.params.activeBoosterId,
             perk1Id = cur.params.selectedPerkIds?.first,
             perk2Id = cur.params.selectedPerkIds?.second,
-            gridDim = dim
+            gridDim = dim,
+            modifiers = cur.params.activeModifiers,
+            hotColor = cur.params.hotColor,
+            totalRounds = cur.params.totalRounds
         )
         val next = store.update { snap ->
             snap.copy(quickPresets = (listOf(preset) + snap.quickPresets).take(com.example.model.CalibrationJsonCodec.MAX_QUICK_PRESETS))
@@ -854,17 +857,21 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
     fun applyQuickPreset(preset: QuickPreset) {
         val entry = OfficialModeCatalog.findById(preset.officialModeId) ?: return
         val cur = _uiState.value
-        val targetDim = if (entry.id == "super_sized") preset.gridDim.coerceIn(8, 9) else 7
-        val nextSuper = if (entry.id == "super_sized") targetDim else cur.calibration.superSizedGridSize
+        val isSuperSized = entry.id == "super_sized" || ModifierId.SUPER_SIZED in preset.modifiers
+        val targetDim = if (isSuperSized) preset.gridDim.coerceIn(8, 9) else 7
+        val nextSuper = if (isSuperSized) targetDim else cur.calibration.superSizedGridSize
         val nextParams = cur.params.copy(
             selectedOfficialModeId = entry.id,
+            activeModifiers = preset.modifiers,
             activeBoosterId = preset.boosterId,
             isBoosterReady = false,
             selectedPerkIds = if (preset.perk1Id != null || preset.perk2Id != null) {
                 preset.perk1Id to preset.perk2Id
             } else null,
             perk1Available = true,
-            perk2Available = true
+            perk2Available = true,
+            hotColor = preset.hotColor,
+            totalRounds = preset.totalRounds?.coerceIn(1, 20) ?: cur.params.totalRounds
         )
         val strategy = StrategyProfileResolver.resolve(entry.baseEngineMode, nextParams, entry)
         val nextSnap = store.update { snap ->
@@ -1181,6 +1188,29 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         _uiState.update { it.copy(manualBrushErase = true, manualBrushSpecial = null) }
     }
 
+    fun toggleManualBrushBlocker(kind: String) {
+        _uiState.update { st ->
+            val cur = st.manualBrushBlocker
+            val next = when (kind) {
+                "frozen" -> cur.copy(frozen = !cur.frozen)
+                "locked" -> cur.copy(locked = !cur.locked)
+                "covered" -> cur.copy(covered = !cur.covered)
+                "counter" -> {
+                    val nextCounter = when (cur.counter) {
+                        null -> 1
+                        1 -> 2
+                        2 -> 3
+                        else -> null
+                    }
+                    cur.copy(counter = nextCounter)
+                }
+                "clear" -> com.example.model.BlockerState()
+                else -> cur
+            }
+            st.copy(manualBrushBlocker = next, manualBrushErase = false)
+        }
+    }
+
     fun resetManualBoard() {
         val cur = _uiState.value
         val dim = expectedGridDimFor(cur.params, cur.calibration.superSizedGridSize)
@@ -1196,8 +1226,15 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val cur = _uiState.value
         val content = when {
             cur.manualBrushErase -> CellContent.Unknown
-            cur.manualBrushSpecial != null -> CellContent.SpecialPiece(cur.manualBrushSpecial, cur.manualBrushColor)
-            else -> CellContent.ColorPiece(cur.manualBrushColor)
+            cur.manualBrushSpecial != null -> CellContent.SpecialPiece(
+                type = cur.manualBrushSpecial,
+                baseColor = cur.manualBrushColor,
+                blocker = cur.manualBrushBlocker
+            )
+            else -> CellContent.ColorPiece(
+                color = cur.manualBrushColor,
+                blocker = cur.manualBrushBlocker
+            )
         }
         val nextBoard = cur.manualBoard.withCell(coord.row, coord.col, content)
         _uiState.update { it.copy(manualBoard = nextBoard) }

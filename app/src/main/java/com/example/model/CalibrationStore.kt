@@ -14,7 +14,10 @@ data class QuickPreset(
     val boosterId: String? = null,
     val perk1Id: String? = null,
     val perk2Id: String? = null,
-    val gridDim: Int = 7
+    val gridDim: Int = 7,
+    val modifiers: Set<ModifierId> = emptySet(),
+    val hotColor: PieceColor? = null,
+    val totalRounds: Int? = null
 ) {
     companion object {
         val defaultTemplates: List<QuickPreset> = listOf(
@@ -121,7 +124,10 @@ object CalibrationJsonCodec {
             append("\"boosterId\":").append(preset.boosterId?.let { "\"${escapeJson(it)}\"" } ?: "null").append(',')
             append("\"perk1Id\":").append(preset.perk1Id?.let { "\"${escapeJson(it)}\"" } ?: "null").append(',')
             append("\"perk2Id\":").append(preset.perk2Id?.let { "\"${escapeJson(it)}\"" } ?: "null").append(',')
-            append("\"gridDim\":").append(preset.gridDim)
+            append("\"gridDim\":").append(preset.gridDim).append(',')
+            append("\"modifiers\":").append(encodeStringSet(preset.modifiers.map { it.name }.toSet())).append(',')
+            append("\"hotColor\":").append(preset.hotColor?.let { "\"${it.name}\"" } ?: "null").append(',')
+            append("\"totalRounds\":").append(preset.totalRounds?.toString() ?: "null")
             append('}')
         }
         append(']')
@@ -366,6 +372,13 @@ object CalibrationJsonCodec {
             val label = (map["label"] as? String)?.trim()?.take(28)?.takeIf { it.isNotEmpty() } ?: continue
             val modeId = map["modeId"] as? String ?: continue
             val dim = ((map["gridDim"] as? Number)?.toInt() ?: 7).let { if (it in listOf(7, 8, 9)) it else 7 }
+            val modifiers = decodeStringSet(map["modifiers"]).mapNotNull { name ->
+                ModifierId.entries.firstOrNull { it.name == name }
+            }.toSet()
+            val hotColor = (map["hotColor"] as? String)?.let { name ->
+                PieceColor.entries.firstOrNull { it.name == name }
+            }
+            val totalRounds = (map["totalRounds"] as? Number)?.toInt()?.coerceIn(1, 20)
             out += QuickPreset(
                 id = id,
                 label = label,
@@ -373,7 +386,10 @@ object CalibrationJsonCodec {
                 boosterId = map["boosterId"] as? String,
                 perk1Id = map["perk1Id"] as? String,
                 perk2Id = map["perk2Id"] as? String,
-                gridDim = dim
+                gridDim = dim,
+                modifiers = modifiers,
+                hotColor = hotColor,
+                totalRounds = totalRounds
             )
         }
         return out

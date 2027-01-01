@@ -53,6 +53,7 @@ fun ManualBoardPanel(
     onSelectColor: (PieceColor) -> Unit,
     onSelectSpecial: (SpecialType?) -> Unit,
     onSelectErase: () -> Unit,
+    onToggleBlocker: (String) -> Unit = {},
     onResetBoard: () -> Unit,
     onAdjustMoves: (Int) -> Unit,
     onAdjustTarget: (Int) -> Unit,
@@ -137,18 +138,14 @@ fun ManualBoardPanel(
             }
         }
 
-        // Special brush row
+        // Special brush row (all SpecialType entries)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val specials = listOf(
-                SpecialType.ARROW_H, SpecialType.ARROW_V, SpecialType.BOMB,
-                SpecialType.LIGHTNING, SpecialType.CROSSHAIR, SpecialType.MUSHROOM
-            )
-            specials.forEach { sp ->
+            SpecialType.entries.forEach { sp ->
                 val selected = state.manualBrushSpecial == sp
                 Surface(
                     onClick = { onSelectSpecial(if (selected) null else sp) },
@@ -167,6 +164,72 @@ fun ManualBoardPanel(
                         Text(
                             text = "${sp.shortCode} ${sp.displayName}",
                             color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+        }
+
+        // Blocker brush row
+        val activeBlocker = state.manualBrushBlocker
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val blockerOptions = listOf(
+                Triple("frozen", "Frozen", activeBlocker.frozen),
+                Triple("locked", "Locked", activeBlocker.locked),
+                Triple("covered", "Covered", activeBlocker.covered),
+                Triple("counter", activeBlocker.counter?.let { "Counter #$it" } ?: "Counter", activeBlocker.counter != null)
+            )
+            blockerOptions.forEach { (key, title, selected) ->
+                Surface(
+                    onClick = { onToggleBlocker(key) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(48.dp)
+                        .testTag("manual_blocker_$key"),
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(
+                        width = if (selected) 2.dp else 1.dp,
+                        color = if (selected) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outline
+                    )
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = title,
+                            color = if (selected) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+            if (!activeBlocker.isNone) {
+                Surface(
+                    onClick = { onToggleBlocker("clear") },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(48.dp)
+                        .testTag("manual_blocker_clear"),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Tanpa Blocker",
+                            color = MaterialTheme.colorScheme.onSurface,
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
@@ -206,6 +269,17 @@ fun ManualBoardPanel(
                             is CellContent.ColorPiece -> if (cell.color == PieceColor.YELLOW || cell.color == PieceColor.WHITE) MaterialTheme.colorScheme.onPrimary else Color.White
                             else -> MaterialTheme.colorScheme.onSurface
                         }
+                        val blocker = when (cell) {
+                            is CellContent.ColorPiece -> cell.blocker
+                            is CellContent.SpecialPiece -> cell.blocker
+                            else -> com.example.model.BlockerState()
+                        }
+                        val blockerBadge = buildString {
+                            if (blocker.frozen) append('F')
+                            if (blocker.locked) append('L')
+                            if (blocker.covered) append('C')
+                            blocker.counter?.let { append(it) }
+                        }
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -213,13 +287,35 @@ fun ManualBoardPanel(
                                 .aspectRatio(1f)
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(bg)
-                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(7.dp))
+                                .border(
+                                    width = if (blocker.isNone) 1.dp else 2.dp,
+                                    color = if (blocker.isNone) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.tertiary,
+                                    shape = RoundedCornerShape(7.dp)
+                                )
                                 .testTag("manual_cell_${r}_${c}")
-                                .semantics { contentDescription = "Sel baris ${r + 1} kolom ${c + 1}: $label" }
+                                .semantics {
+                                    contentDescription = "Sel baris ${r + 1} kolom ${c + 1}: $label" +
+                                        if (blockerBadge.isNotEmpty()) " blocker $blockerBadge" else ""
+                                }
                                 .clickable { onPaintCell(coord) },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(label, color = ink, fontSize = if (label.length > 1) 9.sp else 12.sp, fontWeight = FontWeight.Bold)
+                            if (blockerBadge.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .background(MaterialTheme.colorScheme.tertiary, RoundedCornerShape(bottomStart = 4.dp))
+                                        .padding(horizontal = 2.dp)
+                                ) {
+                                    Text(
+                                        text = blockerBadge,
+                                        color = MaterialTheme.colorScheme.onTertiary,
+                                        fontSize = 7.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
                     }
                 }

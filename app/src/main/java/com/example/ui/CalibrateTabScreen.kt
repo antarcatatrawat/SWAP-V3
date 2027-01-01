@@ -287,6 +287,7 @@ fun CalibrateTabScreen(
                             onSelectColor = { viewModel.setManualBrushColor(it) },
                             onSelectSpecial = { viewModel.setManualBrushSpecial(it) },
                             onSelectErase = { viewModel.setManualBrushErase() },
+                            onToggleBlocker = { viewModel.toggleManualBrushBlocker(it) },
                             onResetBoard = { viewModel.resetManualBoard() },
                             onAdjustMoves = { d ->
                                 viewModel.updateParams { p ->
