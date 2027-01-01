@@ -29,6 +29,12 @@ data class HudOcrBundle(
 
 class HudOcrReader : AutoCloseable {
 
+    internal data class OcrTokenSample(
+        val text: String,
+        val confidence: Float,
+        val heightPx: Int
+    )
+
     private val recognizerLock = Any()
     private var recognizerInstance: com.google.mlkit.vision.text.TextRecognizer? = null
     private val inFlightTasks = AtomicInteger(0)
@@ -94,6 +100,7 @@ class HudOcrReader : AutoCloseable {
             )
         }
         val validExcludes = excludeRects.filter { it.isValidExclude() }
+        val bands = HudVisualScanner.computeHudAnchorBands(fullFrame.width, fullFrame.height, roi)
         val statusBarSkip = (fullFrame.height * 0.042f).toInt().coerceIn(0, fullFrame.height / 6)
         val topEnd = ((roi.top - 0.01f) * fullFrame.height).toInt().coerceIn(statusBarSkip, fullFrame.height)
         val topHeight = (topEnd - statusBarSkip).coerceAtLeast(0)
@@ -110,17 +117,17 @@ class HudOcrReader : AutoCloseable {
 
         if (topHeight >= 32 && !closeRequested.get()) {
             val rawTopCrop = Bitmap.createBitmap(fullFrame, 0, statusBarSkip, fullFrame.width, topHeight)
-            val maskedTopCrop = maskCropForExcludes(
+            val maskedOrEnhancedTop = prepareOcrTargetCrop(
                 rawCrop = rawTopCrop,
                 cropTopPx = statusBarSkip,
                 fullWidth = fullFrame.width,
                 fullHeight = fullFrame.height,
                 excludeRects = validExcludes
             )
-            val topTarget = maskedTopCrop ?: rawTopCrop
+            val topTarget = maskedOrEnhancedTop ?: rawTopCrop
             val ownedTopBitmaps = buildList {
-                if (maskedTopCrop != null && maskedTopCrop !== rawTopCrop && maskedTopCrop !== fullFrame) {
-                    add(maskedTopCrop)
+                if (maskedOrEnhancedTop != null && maskedOrEnhancedTop !== rawTopCrop && maskedOrEnhancedTop !== fullFrame) {
+                    add(maskedOrEnhancedTop)
                 }
                 if (rawTopCrop !== fullFrame) {
                     add(rawTopCrop)
@@ -132,7 +139,9 @@ class HudOcrReader : AutoCloseable {
                 cropTopPx = statusBarSkip,
                 fullWidth = fullFrame.width,
                 fullHeight = fullFrame.height,
-                excludeRects = validExcludes
+                excludeRects = validExcludes,
+                leftMaxFrac = bands.leftMaxFrac,
+                rightMinFrac = bands.rightMinFrac
             )
             bannerText = parsedTop.fullText
             leftHudText = parsedTop.leftText
@@ -146,17 +155,17 @@ class HudOcrReader : AutoCloseable {
         // Scan bottom tray for booster charge (x/y) & short loadout labels without polluting PvP scores
         if (bottomHeight >= 24 && !closeRequested.get()) {
             val rawBottomCrop = Bitmap.createBitmap(fullFrame, 0, bottomStart, fullFrame.width, bottomHeight)
-            val maskedBottomCrop = maskCropForExcludes(
+            val maskedOrEnhancedBottom = prepareOcrTargetCrop(
                 rawCrop = rawBottomCrop,
                 cropTopPx = bottomStart,
                 fullWidth = fullFrame.width,
                 fullHeight = fullFrame.height,
                 excludeRects = validExcludes
             )
-            val bottomTarget = maskedBottomCrop ?: rawBottomCrop
+            val bottomTarget = maskedOrEnhancedBottom ?: rawBottomCrop
             val ownedBottomBitmaps = buildList {
-                if (maskedBottomCrop != null && maskedBottomCrop !== rawBottomCrop && maskedBottomCrop !== fullFrame) {
-                    add(maskedBottomCrop)
+                if (maskedOrEnhancedBottom != null && maskedOrEnhancedBottom !== rawBottomCrop && maskedOrEnhancedBottom !== fullFrame) {
+                    add(maskedOrEnhancedBottom)
                 }
                 if (rawBottomCrop !== fullFrame) {
                     add(rawBottomCrop)
@@ -177,7 +186,13 @@ class HudOcrReader : AutoCloseable {
                     loadoutText = txt
                 }
                 if (!isPvP) {
-                    textParts += txt
+                    val explicitTarget = Regex("""\b\d{1,3}(?:[.,]\d{3})*\s*/\s*\d{2,7}\b""").find(txt)?.value
+                    if (explicitTarget != null) {
+                        val den = HudOcrParser.parseLocaleInt(explicitTarget.substringAfter('/'))
+                        if (den != null && den >= 25) {
+                            textParts += explicitTarget
+                        }
+                    }
                 }
             }
         }
@@ -214,7 +229,7 @@ class HudOcrReader : AutoCloseable {
         )
     }
 
-    private fun maskCropForExcludes(
+    private fun prepareOcrTargetCrop(
         rawCrop: Bitmap,
         cropTopPx: Int,
         fullWidth: Int,
@@ -229,17 +244,28 @@ class HudOcrReader : AutoCloseable {
             fullHeight = fullHeight,
             excludeRects = excludeRects
         )
-        if (rectsPx.isEmpty()) return null
+        val cw = rawCrop.width
+        val ch = rawCrop.height
+        val shouldEnhance = cw * ch in 256..1_200_000
+        if (rectsPx.isEmpty() && !shouldEnhance) return null
         val mutable = rawCrop.copy(Bitmap.Config.ARGB_8888, true) ?: return null
-        val canvas = Canvas(mutable)
-        for (rect in rectsPx) {
-            canvas.drawRect(
-                rect[0].toFloat(),
-                rect[1].toFloat(),
-                rect[2].toFloat(),
-                rect[3].toFloat(),
-                maskPaint
-            )
+        if (shouldEnhance) {
+            val px = IntArray(cw * ch)
+            mutable.getPixels(px, 0, cw, 0, 0, cw, ch)
+            val enhanced = preprocessCropPixels(px, cw, ch)
+            mutable.setPixels(enhanced, 0, cw, 0, 0, cw, ch)
+        }
+        if (rectsPx.isNotEmpty()) {
+            val canvas = Canvas(mutable)
+            for (rect in rectsPx) {
+                canvas.drawRect(
+                    rect[0].toFloat(),
+                    rect[1].toFloat(),
+                    rect[2].toFloat(),
+                    rect[3].toFloat(),
+                    maskPaint
+                )
+            }
         }
         return mutable
     }
@@ -257,7 +283,9 @@ class HudOcrReader : AutoCloseable {
         cropTopPx: Int,
         fullWidth: Int,
         fullHeight: Int,
-        excludeRects: List<NormalizedRoi>
+        excludeRects: List<NormalizedRoi>,
+        leftMaxFrac: Float = 0.36f,
+        rightMinFrac: Float = 0.64f
     ): TopBlocksResult =
         suspendCancellableCoroutine { cont ->
             val recycledFlag = AtomicBoolean(false)
@@ -283,7 +311,7 @@ class HudOcrReader : AutoCloseable {
                         val center = mutableListOf<String>()
                         val right = mutableListOf<String>()
                         for (block in result.textBlocks) {
-                            val t = block.text.trim()
+                            val t = extractConfidentBlockText(block)
                             if (t.isEmpty()) continue
                             val box = block.boundingBox
                             if (box != null && isCropBoxExcluded(
@@ -292,7 +320,11 @@ class HudOcrReader : AutoCloseable {
                                     cropTopPx = cropTopPx,
                                     fullWidth = fullWidth,
                                     fullHeight = fullHeight,
-                                    excludeRects = excludeRects
+                                    excludeRects = excludeRects,
+                                    boxLeftPx = box.left.toFloat(),
+                                    boxTopPx = box.top.toFloat(),
+                                    boxRightPx = box.right.toFloat(),
+                                    boxBottomPx = box.bottom.toFloat()
                                 )
                             ) {
                                 continue
@@ -303,8 +335,8 @@ class HudOcrReader : AutoCloseable {
                             } else {
                                 val cxFrac = box.exactCenterX() / w
                                 when {
-                                    cxFrac < 0.36f -> left += t
-                                    cxFrac > 0.64f -> right += t
+                                    cxFrac < leftMaxFrac -> left += t
+                                    cxFrac > rightMinFrac -> right += t
                                     else -> center += t
                                 }
                             }
@@ -365,7 +397,7 @@ class HudOcrReader : AutoCloseable {
                     .addOnSuccessListener { result ->
                         val allowed = ArrayList<String>(result.textBlocks.size)
                         for (block in result.textBlocks) {
-                            val t = block.text.trim()
+                            val t = extractConfidentBlockText(block)
                             if (t.isEmpty()) continue
                             val box = block.boundingBox
                             if (box != null && isCropBoxExcluded(
@@ -374,7 +406,11 @@ class HudOcrReader : AutoCloseable {
                                     cropTopPx = cropTopPx,
                                     fullWidth = fullWidth,
                                     fullHeight = fullHeight,
-                                    excludeRects = excludeRects
+                                    excludeRects = excludeRects,
+                                    boxLeftPx = box.left.toFloat(),
+                                    boxTopPx = box.top.toFloat(),
+                                    boxRightPx = box.right.toFloat(),
+                                    boxBottomPx = box.bottom.toFloat()
                                 )
                             ) {
                                 continue
@@ -439,18 +475,140 @@ class HudOcrReader : AutoCloseable {
             return out
         }
 
+        /**
+         * Pure-JVM luminance contrast stretch + gentle 3x3 unsharp boost on HUD crops
+         * so gold-on-blue `4/7` charges and stylized numerals read crisply in OCR.
+         */
+        internal fun preprocessCropPixels(pixels: IntArray, w: Int, h: Int): IntArray {
+            if (w < 3 || h < 3 || pixels.size < w * h) return pixels.copyOf()
+            val n = w * h
+            val lum = IntArray(n)
+            var minL = 255
+            var maxL = 0
+            for (i in 0 until n) {
+                val px = pixels[i]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val y = (r * 77 + g * 150 + b * 29) ushr 8
+                lum[i] = y
+                if (y < minL) minL = y
+                if (y > maxL) maxL = y
+            }
+            val span = (maxL - minL).coerceAtLeast(1)
+            val doStretch = span in 24..210
+            val out = pixels.copyOf()
+            val invSpan = 255f / span
+            for (y in 1 until h - 1) {
+                val rowOff = y * w
+                for (x in 1 until w - 1) {
+                    val idx = rowOff + x
+                    val centerL = lum[idx]
+                    val avgNeighbor = (
+                        lum[idx - w - 1] + lum[idx - w] + lum[idx - w + 1] +
+                            lum[idx - 1] + lum[idx + 1] +
+                            lum[idx + w - 1] + lum[idx + w] + lum[idx + w + 1]
+                        ) ushr 3
+                    val sharpDelta = ((centerL - avgNeighbor) * 0.45f).toInt().coerceIn(-48, 48)
+                    val px = pixels[idx]
+                    var r = (px ushr 16) and 0xFF
+                    var g = (px ushr 8) and 0xFF
+                    var b = px and 0xFF
+                    if (doStretch) {
+                        r = (((r - minL) * invSpan)).toInt()
+                        g = (((g - minL) * invSpan)).toInt()
+                        b = (((b - minL) * invSpan)).toInt()
+                    }
+                    r = (r + sharpDelta).coerceIn(0, 255)
+                    g = (g + sharpDelta).coerceIn(0, 255)
+                    b = (b + sharpDelta).coerceIn(0, 255)
+                    out[idx] = (px and (0xFF shl 24)) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            return out
+        }
+
+        internal fun filterOcrElementTokens(tokens: List<OcrTokenSample>): List<String> {
+            if (tokens.isEmpty()) return emptyList()
+            val validHeights = tokens.mapNotNull { t -> t.heightPx.takeIf { it > 0 } }.sorted()
+            val refH = if (validHeights.isNotEmpty()) {
+                validHeights[((validHeights.size * 3) / 5).coerceAtMost(validHeights.lastIndex)]
+            } else 0
+            val out = ArrayList<String>(tokens.size)
+            for (t in tokens) {
+                val text = t.text.trim()
+                if (text.isEmpty()) continue
+                if (text.length <= 1 && t.confidence > 0f && t.confidence < 0.45f) continue
+                if (refH >= 12 && t.heightPx in 1 until (refH * 0.42f).toInt()) {
+                    val keepTiny = text.any { it.isDigit() || it == '/' } && t.confidence >= 0.72f
+                    if (!keepTiny) continue
+                }
+                out += text
+            }
+            return out
+        }
+
+        internal fun extractConfidentBlockText(block: com.google.mlkit.vision.text.Text.TextBlock): String {
+            if (block.lines.isEmpty()) return block.text.trim()
+            val keptLines = ArrayList<String>(block.lines.size)
+            for (line in block.lines) {
+                if (line.elements.isEmpty()) {
+                    val lt = line.text.trim()
+                    if (lt.isNotEmpty()) keptLines += lt
+                    continue
+                }
+                val samples = line.elements.map { el ->
+                    OcrTokenSample(
+                        text = el.text,
+                        confidence = el.confidence,
+                        heightPx = el.boundingBox?.height() ?: 0
+                    )
+                }
+                val keptEls = filterOcrElementTokens(samples)
+                if (keptEls.isNotEmpty()) {
+                    keptLines += keptEls.joinToString(" ")
+                }
+            }
+            return keptLines.joinToString("\n").trim()
+        }
+
         internal fun isCropBoxExcluded(
             cxPx: Float,
             cyPx: Float,
             cropTopPx: Int,
             fullWidth: Int,
             fullHeight: Int,
-            excludeRects: List<NormalizedRoi>
+            excludeRects: List<NormalizedRoi>,
+            boxLeftPx: Float? = null,
+            boxTopPx: Float? = null,
+            boxRightPx: Float? = null,
+            boxBottomPx: Float? = null
         ): Boolean {
             if (fullWidth <= 0 || fullHeight <= 0 || excludeRects.isEmpty()) return false
             val nx = cxPx / fullWidth.toFloat()
             val ny = (cropTopPx + cyPx) / fullHeight.toFloat()
-            return excludeRects.any { r -> r.isValidExclude() && nx in r.left..r.right && ny in r.top..r.bottom }
+            for (r in excludeRects) {
+                if (!r.isValidExclude()) continue
+                if (nx in r.left..r.right && ny in r.top..r.bottom) return true
+                if (boxLeftPx != null && boxTopPx != null && boxRightPx != null && boxBottomPx != null) {
+                    val bl = boxLeftPx / fullWidth.toFloat()
+                    val br = boxRightPx / fullWidth.toFloat()
+                    val bt = (cropTopPx + boxTopPx) / fullHeight.toFloat()
+                    val bb = (cropTopPx + boxBottomPx) / fullHeight.toFloat()
+                    val bArea = ((br - bl) * (bb - bt)).coerceAtLeast(0f)
+                    if (bArea > 1e-6f) {
+                        val ixL = maxOf(bl, r.left)
+                        val ixT = maxOf(bt, r.top)
+                        val ixR = minOf(br, r.right)
+                        val ixB = minOf(bb, r.bottom)
+                        if (ixR > ixL && ixB > ixT) {
+                            val overlapFrac = ((ixR - ixL) * (ixB - ixT)) / bArea
+                            if (overlapFrac >= 0.35f) return true
+                        }
+                    }
+                }
+            }
+            return false
         }
     }
 }

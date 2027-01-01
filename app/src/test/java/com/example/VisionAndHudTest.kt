@@ -208,7 +208,9 @@ class VisionAndHudTest {
         val board2 = BoardState(7, 7, modCells)
 
         val d2 = tracker.observeFrame(board2, isVeryDarkFrame = false, detectedProfile = ColorProfileKind.NORMAL, profileMargin = 0f)
-        assertTrue("Board with 2 shimmered cells must still be accepted as stable", d2.isStable)
+        org.junit.Assert.assertFalse("Single altered frame must not emit without repeat verification", d2.isStable)
+        val d3 = tracker.observeFrame(board2, isVeryDarkFrame = false, detectedProfile = ColorProfileKind.NORMAL, profileMargin = 0f)
+        assertTrue("Repeated altered board stabilizes cleanly", d3.isStable)
     }
 
     @Test

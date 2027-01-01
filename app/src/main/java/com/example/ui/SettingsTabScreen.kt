@@ -65,6 +65,7 @@ fun SettingsTabScreen(
     onRequestNotificationPermission: () -> Unit,
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
+    onExportDataset: () -> Unit = {},
     viewModel: SoloAdvisorViewModel
 ) {
     val ks = state.calibration.killSwitch
@@ -409,6 +410,81 @@ fun SettingsTabScreen(
                         stringResource(R.string.action_reset_confirm),
                         color = MaterialTheme.colorScheme.tertiary
                     )
+                }
+            }
+        }
+
+        // Opt-In Local Training Dataset Card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Dataset Latih Lokal (Opt-In)", style = MaterialTheme.typography.titleSmall)
+                    StatusBadgePill(
+                        text = "${state.datasetStats.totalSamples} Sampel",
+                        accent = if (state.calibration.optInLocalDatasetLogging) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                Text(
+                    text = "Rekam koreksi sel & transisi skor giliran secara lokal untuk evaluasi akurasi offline. Default mati; tidak pernah dikirim ke internet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                TacticalToggleRow(
+                    title = "Catat Koreksi & Transisi Giliran (Lokal)",
+                    checked = state.calibration.optInLocalDatasetLogging,
+                    testTag = "toggle_opt_in_dataset"
+                ) {
+                    viewModel.setOptInLocalDatasetLogging(!state.calibration.optInLocalDatasetLogging)
+                }
+                Text(
+                    text = "Tersimpan: ${state.datasetStats.cellSampleCount} koreksi sel • ${state.datasetStats.turnSampleCount} transisi giliran (${(state.datasetStats.totalBytes / 1024L)} KB)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onExportDataset,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("export_dataset_button")
+                    ) {
+                        Icon(Icons.Outlined.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Ekspor Dataset", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.clearLocalDataset() },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("clear_dataset_button")
+                    ) {
+                        Icon(Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.tertiary)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Hapus Data", color = MaterialTheme.colorScheme.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }

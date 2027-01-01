@@ -1,19 +1,25 @@
 package com.example.vision
 
+import com.example.model.CellBelief
 import com.example.model.ColorBlindAssistOption
 import com.example.model.PieceColor
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cbrt
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Pure Kotlin RGB->HSV + CIE Lab (Delta-E76) classifier supporting dual profiles
- * (Normal vs Color Blind Assist), weighted circular HSV + perceptual Lab distance,
- * gentle per-frame white-balance compensation, adaptive 5/6/7-color clustering,
- * and whole-board margin hysteresis.
+ * Pure Kotlin RGB->HSV + CIE Lab (CIEDE2000 & Delta-E76) classifier supporting dual profiles
+ * (Normal vs Color Blind Assist), weighted circular HSV + perceptual CIEDE2000 distance,
+ * geometric-median patch estimation, per-color variance scaling, palette-collapse protection,
+ * gentle per-frame white-balance compensation, and Top-2 CellBelief posterior probabilities.
  */
 data class HsvColor(val h: Float, val s: Float, val v: Float)
 
@@ -25,6 +31,17 @@ data class ColorClassification(
     val secondMargin: Float,
     val hsv: HsvColor
 )
+
+data class ColorClassificationResult(
+    val color: PieceColor?,
+    val confidence: Float,
+    val secondMargin: Float,
+    val hsv: HsvColor,
+    val belief: CellBelief,
+    val paletteCollapsePenalty: Float = 0f
+) {
+    fun toColorClassification(): ColorClassification = ColorClassification(color, confidence, secondMargin, hsv)
+}
 
 enum class ColorProfileKind(val displayName: String) {
     NORMAL("Normal"),
@@ -133,11 +150,125 @@ object HsvClassifier {
         return rgbFloatToLab(r, g, b)
     }
 
+    private fun invLabPivot(t: Double): Double =
+        if (t > 0.2068965517) t * t * t else (t - 16.0 / 116.0) / 7.787
+
+    private fun linearToSrgb(c: Double): Float {
+        val cc = c.coerceIn(0.0, 1.0)
+        return if (cc <= 0.0031308) {
+            (12.92 * cc).toFloat()
+        } else {
+            (1.055 * cc.pow(1.0 / 2.4) - 0.055).toFloat()
+        }
+    }
+
+    fun labToRgb(lab: LabColor): Triple<Float, Float, Float> {
+        val fy = (lab.l.toDouble() + 16.0) / 116.0
+        val fx = fy + (lab.a.toDouble() / 500.0)
+        val fz = fy - (lab.b.toDouble() / 200.0)
+        val x = 0.95047 * invLabPivot(fx)
+        val y = 1.00000 * invLabPivot(fy)
+        val z = 1.08883 * invLabPivot(fz)
+        val rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
+        val gl = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
+        val bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
+        return Triple(linearToSrgb(rl), linearToSrgb(gl), linearToSrgb(bl))
+    }
+
+    fun labToHsv(lab: LabColor): HsvColor {
+        val (r, g, b) = labToRgb(lab)
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val delta = maxC - minC
+        val h = when {
+            delta < 1e-4f -> 0f
+            maxC == r -> (60f * (((g - b) / delta) % 6f) + 360f) % 360f
+            maxC == g -> 60f * ((b - r) / delta + 2f)
+            else -> 60f * ((r - g) / delta + 4f)
+        }
+        val s = if (maxC < 1e-4f) 0f else delta / maxC
+        return HsvColor(h, s, maxC)
+    }
+
     fun deltaE76(c1: LabColor, c2: LabColor): Float {
         val dl = c1.l - c2.l
         val da = c1.a - c2.a
         val db = c1.b - c2.b
         return sqrt(dl * dl + da * da + db * db)
+    }
+
+    /**
+     * Full Sharma-Wu-Dalal CIEDE2000 color difference (kL = kC = kH = 1).
+     * Eliminates blue-violet and warm red-orange non-uniformities of Euclidean Lab.
+     */
+    fun deltaE2000(c1: LabColor, c2: LabColor): Float {
+        val l1 = c1.l.toDouble()
+        val a1 = c1.a.toDouble()
+        val b1 = c1.b.toDouble()
+        val l2 = c2.l.toDouble()
+        val a2 = c2.a.toDouble()
+        val b2 = c2.b.toDouble()
+
+        val c1Star = sqrt(a1 * a1 + b1 * b1)
+        val c2Star = sqrt(a2 * a2 + b2 * b2)
+        val cBar = 0.5 * (c1Star + c2Star)
+        val cBar7 = cBar.pow(7)
+        val twentyFive7 = 6103515625.0 // 25^7
+        val g = 0.5 * (1.0 - sqrt(cBar7 / (cBar7 + twentyFive7)))
+
+        val a1Prime = (1.0 + g) * a1
+        val a2Prime = (1.0 + g) * a2
+        val c1Prime = sqrt(a1Prime * a1Prime + b1 * b1)
+        val c2Prime = sqrt(a2Prime * a2Prime + b2 * b2)
+
+        val h1Prime = huePrimeDeg(b1, a1Prime)
+        val h2Prime = huePrimeDeg(b2, a2Prime)
+
+        val deltaLPrime = l2 - l1
+        val deltaCPrime = c2Prime - c1Prime
+
+        val deltahPrime = when {
+            c1Prime * c2Prime == 0.0 -> 0.0
+            abs(h2Prime - h1Prime) <= 180.0 -> h2Prime - h1Prime
+            (h2Prime - h1Prime) > 180.0 -> (h2Prime - h1Prime) - 360.0
+            else -> (h2Prime - h1Prime) + 360.0
+        }
+        val deltaHPrime = 2.0 * sqrt(c1Prime * c2Prime) * sin(Math.toRadians(deltahPrime * 0.5))
+
+        val lBarPrime = 0.5 * (l1 + l2)
+        val cBarPrime = 0.5 * (c1Prime + c2Prime)
+        val hBarPrime = when {
+            c1Prime * c2Prime == 0.0 -> h1Prime + h2Prime
+            abs(h1Prime - h2Prime) <= 180.0 -> 0.5 * (h1Prime + h2Prime)
+            (h1Prime + h2Prime) < 360.0 -> 0.5 * (h1Prime + h2Prime + 360.0)
+            else -> 0.5 * (h1Prime + h2Prime - 360.0)
+        }
+
+        val t = 1.0 -
+            0.17 * cos(Math.toRadians(hBarPrime - 30.0)) +
+            0.24 * cos(Math.toRadians(2.0 * hBarPrime)) +
+            0.32 * cos(Math.toRadians(3.0 * hBarPrime + 6.0)) -
+            0.20 * cos(Math.toRadians(4.0 * hBarPrime - 63.0))
+
+        val deltaTheta = 30.0 * exp(-((hBarPrime - 275.0) / 25.0).pow(2))
+        val cBarPrime7 = cBarPrime.pow(7)
+        val rC = 2.0 * sqrt(cBarPrime7 / (cBarPrime7 + twentyFive7))
+        val lBarMinus50Sq = (lBarPrime - 50.0) * (lBarPrime - 50.0)
+        val sL = 1.0 + (0.015 * lBarMinus50Sq) / sqrt(20.0 + lBarMinus50Sq)
+        val sC = 1.0 + 0.045 * cBarPrime
+        val sH = 1.0 + 0.015 * cBarPrime * t
+        val rT = -sin(Math.toRadians(2.0 * deltaTheta)) * rC
+
+        val lTerm = deltaLPrime / sL
+        val cTerm = deltaCPrime / sC
+        val hTerm = deltaHPrime / sH
+        return sqrt(lTerm * lTerm + cTerm * cTerm + hTerm * hTerm + rT * cTerm * hTerm).toFloat()
+    }
+
+    private fun huePrimeDeg(b: Double, aPrime: Double): Double {
+        if (b == 0.0 && aPrime == 0.0) return 0.0
+        val deg = atan2(b, aPrime) * 180.0 / PI
+        return if (deg >= 0.0) deg else deg + 360.0
     }
 
     /**
@@ -221,7 +352,7 @@ object HsvClassifier {
                 var secondDist = Float.MAX_VALUE
                 for (color in activePalette) {
                     val c = centers.getValue(color)
-                    val d = deltaE76(pt, c)
+                    val d = deltaE2000(pt, c)
                     if (d < bestDist) {
                         secondDist = bestDist
                         bestDist = d
@@ -230,7 +361,7 @@ object HsvClassifier {
                         secondDist = d
                     }
                 }
-                if (bestColor != null && bestDist <= 42f && (secondDist - bestDist) >= 5.5f) {
+                if (bestColor != null && bestDist <= 34f && (secondDist - bestDist) >= 4.0f) {
                     sumsL[bestColor] = (sumsL[bestColor] ?: 0f) + pt.l
                     sumsA[bestColor] = (sumsA[bestColor] ?: 0f) + pt.a
                     sumsB[bestColor] = (sumsB[bestColor] ?: 0f) + pt.b
@@ -258,10 +389,10 @@ object HsvClassifier {
                     nextB = anchor.b + (nextB - anchor.b) * scale
                 }
                 val candidate = LabColor(nextL, nextA, nextB)
-                // Guard against collapsing two chromatic clusters together
+                // Guard against collapsing two chromatic clusters together in CIEDE2000 space
                 val tooClose = activePalette.any { other ->
                     other != color && other != PieceColor.WHITE && color != PieceColor.WHITE &&
-                        deltaE76(candidate, centers.getValue(other)) < 18f
+                        deltaE2000(candidate, centers.getValue(other)) < 14f
                 }
                 if (!tooClose) {
                     centers[color] = candidate
@@ -278,14 +409,38 @@ object HsvClassifier {
         confidenceThreshold: Float = 0.72f,
         brightnessScale: Float = 1f,
         labPrototypes: Map<PieceColor, LabColor>? = null,
-        wbShiftLab: Pair<Float, Float>? = null
-    ): ColorClassification {
+        wbShiftLab: Pair<Float, Float>? = null,
+        colorVarianceScales: Map<PieceColor, Float>? = null
+    ): ColorClassification = classifyWithBelief(
+        hsv = hsv,
+        activePalette = activePalette,
+        prototypes = prototypes,
+        confidenceThreshold = confidenceThreshold,
+        brightnessScale = brightnessScale,
+        labPrototypes = labPrototypes,
+        wbShiftLab = wbShiftLab,
+        colorVarianceScales = colorVarianceScales
+    ).toColorClassification()
+
+    /**
+     * Full classification with CIEDE2000 + weighted HSV, per-color variance scaling,
+     * palette-collapse penalty, and temperature-scaled Top-2 CellBelief probabilities.
+     */
+    fun classifyWithBelief(
+        hsv: HsvColor,
+        activePalette: List<PieceColor>,
+        prototypes: Map<PieceColor, HsvColor>,
+        confidenceThreshold: Float = 0.72f,
+        brightnessScale: Float = 1f,
+        labPrototypes: Map<PieceColor, LabColor>? = null,
+        wbShiftLab: Pair<Float, Float>? = null,
+        colorVarianceScales: Map<PieceColor, Float>? = null
+    ): ColorClassificationResult {
         val adjustedV = (hsv.v * brightnessScale).coerceIn(0f, 1f)
         val norm = HsvColor(hsv.h, hsv.s, adjustedV)
 
-        // Reject very dark empty frames / shadows
         if (norm.v < 0.20f) {
-            return ColorClassification(null, 0f, 0f, norm)
+            return ColorClassificationResult(null, 0f, 0f, norm, CellBelief())
         }
 
         val sampleLab = if (labPrototypes != null) {
@@ -295,44 +450,90 @@ object HsvClassifier {
             LabColor(raw.l, raw.a - da, raw.b - db)
         } else null
 
+        // Palette-collapse guard: detect when any chromatic prototype pair sits dangerously close in ΔE00
+        var minPairwiseDe00 = Float.MAX_VALUE
+        if (labPrototypes != null && activePalette.size >= 2) {
+            for (i in activePalette.indices) {
+                val c1 = activePalette[i]
+                if (c1 == PieceColor.WHITE) continue
+                val l1 = labPrototypes[c1] ?: continue
+                for (j in i + 1 until activePalette.size) {
+                    val c2 = activePalette[j]
+                    if (c2 == PieceColor.WHITE) continue
+                    val l2 = labPrototypes[c2] ?: continue
+                    val d = deltaE2000(l1, l2)
+                    if (d < minPairwiseDe00) minPairwiseDe00 = d
+                }
+            }
+        }
+        val collapsePenalty = if (minPairwiseDe00 < 14f) ((14f - minPairwiseDe00) / 14f * 0.22f).coerceIn(0f, 0.22f) else 0f
+
+        val dists = FloatArray(activePalette.size)
         var bestColor: PieceColor? = null
         var bestDist = Float.MAX_VALUE
+        var secondColor: PieceColor? = null
         var secondDist = Float.MAX_VALUE
+
         for (i in activePalette.indices) {
             val color = activePalette[i]
             val proto = prototypes[color] ?: DEFAULT_NORMAL_PROTOTYPES[color] ?: FALLBACK_ZERO_HSV
             val hsvDist = weightedDistance(norm, color, proto)
-            val dist = if (sampleLab != null && labPrototypes != null) {
+            val rawDist = if (sampleLab != null && labPrototypes != null) {
                 val protoLab = labPrototypes[color] ?: hsvToLab(proto)
-                val labNorm = (deltaE76(sampleLab, protoLab) / 110f).coerceIn(0f, 1.5f)
-                // Combine perceptual Lab Delta-E with circular HSV distance for warm/night-light resilience
-                val labWeight = if (color == PieceColor.WHITE) 0.45f else 0.35f
+                val de00 = deltaE2000(sampleLab, protoLab)
+                val labNorm = (de00 / 72f).coerceIn(0f, 1.5f)
+                val labWeight = if (color == PieceColor.WHITE) 0.48f else 0.40f
                 (hsvDist * (1f - labWeight) + labNorm * labWeight).coerceIn(0f, 1.5f)
             } else {
                 hsvDist
             }
+            val varScale = colorVarianceScales?.get(color)?.coerceIn(0.75f, 1.45f) ?: 1f
+            val dist = (rawDist / varScale).coerceIn(0f, 1.5f)
+            dists[i] = dist
             if (dist < bestDist) {
                 secondDist = bestDist
+                secondColor = bestColor
                 bestDist = dist
                 bestColor = color
             } else if (dist < secondDist) {
                 secondDist = dist
+                secondColor = color
             }
         }
-        if (bestColor == null) return ColorClassification(null, 0f, 0f, norm)
+        if (bestColor == null) return ColorClassificationResult(null, 0f, 0f, norm, CellBelief())
         val second = if (secondDist == Float.MAX_VALUE) 1f else secondDist
+
+        // Temperature-scaled softmax over negative distances for well-calibrated Top-2 belief
+        val invTemp = 6.5
+        var sumExp = 0.0
+        var topExp = 0.0
+        var secondExp = 0.0
+        for (i in activePalette.indices) {
+            val e = exp(-(dists[i] - bestDist) * invTemp)
+            sumExp += e
+            val col = activePalette[i]
+            if (col == bestColor) topExp = e
+            else if (col == secondColor) secondExp = e
+        }
+        val topProb = if (sumExp > 1e-9) (topExp / sumExp).toFloat().coerceIn(0f, 1f) else 1f
+        val runnerUpProb = if (sumExp > 1e-9 && secondColor != null) (secondExp / sumExp).toFloat().coerceIn(0f, 1f) else 0f
+        val belief = CellBelief(
+            topColor = bestColor,
+            topProb = topProb,
+            runnerUpColor = secondColor,
+            runnerUpProb = runnerUpProb
+        )
 
         val rawConfidence = (1f - bestDist).coerceIn(0f, 1f)
         val margin = (second - bestDist).coerceIn(0f, 1f)
-        val blendedConf = (rawConfidence * 0.78f + (margin * 3.0f).coerceIn(0f, 1f) * 0.22f).coerceIn(0f, 1f)
+        val blendedConf = ((rawConfidence * 0.78f + (margin * 3.0f).coerceIn(0f, 1f) * 0.22f) - collapsePenalty).coerceIn(0f, 1f)
 
-        // Tiered threshold: if top candidate has a clear margin from 2nd best, allow lower threshold down to 0.56f
         val effectiveThreshold = if (margin >= 0.16f) (confidenceThreshold - 0.12f).coerceAtLeast(0.56f) else confidenceThreshold
 
         return if (blendedConf >= effectiveThreshold) {
-            ColorClassification(bestColor, blendedConf, margin, norm)
+            ColorClassificationResult(bestColor, blendedConf, margin, norm, belief, collapsePenalty)
         } else {
-            ColorClassification(null, blendedConf, margin, norm)
+            ColorClassificationResult(null, blendedConf, margin, norm, belief, collapsePenalty)
         }
     }
 
@@ -469,6 +670,109 @@ object HsvClassifier {
         val medV = scratchV[mid]
         val medH = (roughH + scratchRel[mid] + 360f) % 360f
         return HsvColor(medH, medS, medV)
+    }
+
+    /**
+     * Weiszfeld geometric median in RGB space (outlier-immune against single-pixel sparkles/edges),
+     * filtering out dark shadow pixels and returning the resulting HSV color.
+     */
+    fun geometricMedianHsv(
+        pixels: IntArray,
+        count: Int,
+        iterations: Int = 5
+    ): HsvColor {
+        if (count <= 0) return HsvColor(0f, 0f, 0f)
+        val rs = FloatArray(count)
+        val gs = FloatArray(count)
+        val bs = FloatArray(count)
+        var valid = 0
+        var vivid = 0
+        for (i in 0 until count) {
+            val argb = pixels[i]
+            val r = ((argb shr 16) and 0xFF) / 255f
+            val g = ((argb shr 8) and 0xFF) / 255f
+            val b = (argb and 0xFF) / 255f
+            val v = max(r, max(g, b))
+            if (v < 0.20f) continue
+            val delta = v - min(r, min(g, b))
+            val s = delta / v
+            rs[valid] = r
+            gs[valid] = g
+            bs[valid] = b
+            valid++
+            if (s >= 0.24f && v >= 0.26f) vivid++
+        }
+        if (valid == 0) return averageHsv(pixels, count)
+
+        // Prefer vivid chromatic core when >=25% of valid patch pixels are chromatic (rejects specular white highlights)
+        var poolLen = valid
+        if (valid >= 4 && vivid >= 3 && vivid * 4 >= valid) {
+            var w = 0
+            for (i in 0 until valid) {
+                val r = rs[i]
+                val g = gs[i]
+                val b = bs[i]
+                val v = max(r, max(g, b))
+                val s = (v - min(r, min(g, b))) / v.coerceAtLeast(1e-4f)
+                if (s >= 0.24f && v >= 0.26f) {
+                    rs[w] = r
+                    gs[w] = g
+                    bs[w] = b
+                    w++
+                }
+            }
+            poolLen = w
+        }
+
+        // Initialize Weiszfeld estimator at coordinate mean
+        var mx = 0.0
+        var my = 0.0
+        var mz = 0.0
+        for (i in 0 until poolLen) {
+            mx += rs[i]
+            my += gs[i]
+            mz += bs[i]
+        }
+        mx /= poolLen
+        my /= poolLen
+        mz /= poolLen
+
+        repeat(iterations.coerceIn(1, 10)) {
+            var numX = 0.0
+            var numY = 0.0
+            var numZ = 0.0
+            var wSum = 0.0
+            for (i in 0 until poolLen) {
+                val dx = rs[i] - mx
+                val dy = gs[i] - my
+                val dz = bs[i] - mz
+                val dist = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-5)
+                val weight = 1.0 / dist
+                numX += rs[i] * weight
+                numY += gs[i] * weight
+                numZ += bs[i] * weight
+                wSum += weight
+            }
+            if (wSum > 1e-9) {
+                mx = numX / wSum
+                my = numY / wSum
+                mz = numZ / wSum
+            }
+        }
+        val mr = mx.toFloat().coerceIn(0f, 1f)
+        val mg = my.toFloat().coerceIn(0f, 1f)
+        val mb = mz.toFloat().coerceIn(0f, 1f)
+        val maxC = max(mr, max(mg, mb))
+        val minC = min(mr, min(mg, mb))
+        val delta = maxC - minC
+        val h = when {
+            delta < 1e-4f -> 0f
+            maxC == mr -> (60f * (((mg - mb) / delta) % 6f) + 360f) % 360f
+            maxC == mg -> 60f * ((mb - mr) / delta + 2f)
+            else -> 60f * ((mr - mg) / delta + 4f)
+        }
+        val s = if (maxC < 1e-4f) 0f else delta / maxC
+        return HsvColor(h, s, maxC)
     }
 
     private fun insertionSortPrefix(arr: FloatArray, len: Int) {

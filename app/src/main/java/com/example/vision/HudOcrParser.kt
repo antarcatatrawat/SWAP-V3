@@ -36,13 +36,14 @@ data class BoosterChargeReading(
 
 object HudOcrParser {
 
-    private val scoreTargetRegex = Regex("""([0-9Oo|]{1,3}(?:[.,][0-9Oo|]{3})*|[0-9Oo|]{1,7})\s*/\s*([0-9Oo|]{1,3}(?:[.,][0-9Oo|]{3})*|[0-9Oo|]{1,7})""")
+    private val scoreTargetRegex = Regex("""([0-9Oo|lI]{1,3}(?:[., ][0-9Oo|lISBGZ]{3})*|[0-9Oo|lISBGZ]{1,7})\s*/\s*([0-9Oo|lISBGZ]{1,3}(?:[., ][0-9Oo|lISBGZ]{3})*|[0-9Oo|lISBGZ]{1,7})""")
     private val timerRegex = Regex("""\b(\d{1,2})\s*:\s*([0-5]\d)\b""")
     private val timeLeftRegex = Regex("""(?i)\b(?:time\s*left|waktu\s*sisa|sisa\s*waktu)\s*[:\-]?\s*(\d{1,3})\b""")
     private val roundRegex = Regex("""(?i)\b(?:round|ronde|rd)\s*(\d{1,2})\s*(?:/|of|dari)\s*(\d{1,2})\b""")
-    private val movesLabelRegex = Regex("""(?i)\b(?:moves?|langkah|sisa)\s*[:\-]?\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:moves?|langkah|left)\b""")
+    private val movesLabelRegex = Regex("""(?i)\b(?:moves?(?:\s*left)?|langkah(?:\s*sisa)?|sisa(?:\s*langkah)?)\s*[:\-]?\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:moves?|langkah|left)\b""")
     private val hpLabelRegex = Regex("""(?i)\bhp\s*[:\-]?\s*(\d{1,4})\b""")
     private val standaloneNumberRegex = Regex("""\b\d{1,3}(?:[.,]\d{3})+\b|\b\d{1,6}\b""")
+    private val soloSpaceNumberRegex = Regex("""\b\d{1,3}(?:[., ]\d{3})+\b|\b\d{1,6}\b""")
     private val pvpNoiseRegex = Regex(
         """(?i)\b(?:top\s*\d+|rank\s*#?\d+|\d+\s*wins?|lv\.?\s*\d+|level\s*\d+|x\s*\d+)\b|\b\d+\s*=\s*[a-z]+\b|\b\d{1,2}\s*:\s*[0-5]\d\b"""
     )
@@ -76,6 +77,7 @@ object HudOcrParser {
 
         // 2. Timer "0:42" OR Match Masters "Time Left: 102"
         var textWithoutTimer = workingText
+        var consumedTimerByStrip = false
         timerRegex.find(workingText)?.let { m ->
             val mins = m.groupValues[1].toIntOrNull() ?: 0
             val secs = m.groupValues[2].toIntOrNull() ?: 0
@@ -83,6 +85,7 @@ object HudOcrParser {
             if (total in 0..600) {
                 timerSec = total
                 textWithoutTimer = textWithoutTimer.replace(timerRegex, " ")
+                consumedTimerByStrip = true
             }
         }
         timeLeftRegex.find(textWithoutTimer)?.let { m ->
@@ -90,6 +93,7 @@ object HudOcrParser {
             if (secs != null && secs in 0..600) {
                 timerSec = secs
                 textWithoutTimer = textWithoutTimer.replace(timeLeftRegex, " ")
+                consumedTimerByStrip = true
             }
         }
 
@@ -103,8 +107,6 @@ object HudOcrParser {
                 if (isHpMode && b in 25..1500 && a in 0..b) {
                     validScoreFractions += a to b
                 } else if (!isHpMode && b in 25..5_000_000 && a in 0..(b * 3)) {
-                    // Any denominator <= 24 (e.g., /7, /8, /10) is a booster charge bar, NOT a score target;
-                    // allow a > b (e.g., 650/600) when player just crossed a Score Rally / Solo checkpoint
                     validScoreFractions += a to b
                 }
             }
@@ -117,16 +119,17 @@ object HudOcrParser {
                 score = validScoreFractions[0].first
                 target = validScoreFractions[0].second
             }
-            // Remove all fractions (including booster charge bars x/7) before standalone number fallback
             textWithoutTimer = textWithoutTimer.replace(scoreTargetRegex, " ")
         }
 
         // 4. Labeled moves fallback (uses textWithoutTimer so "Time Left: 102" never leaks into moves)
+        var consumedMovesByStrip = false
         movesLabelRegex.find(textWithoutTimer)?.let { m ->
             val cand = (m.groupValues[1].ifEmpty { m.groupValues[2] }).toIntOrNull()
             if (cand != null && cand in 0..45) {
                 moves = cand
                 textWithoutTimer = textWithoutTimer.replace(movesLabelRegex, " ")
+                consumedMovesByStrip = true
             }
         }
 
@@ -142,11 +145,13 @@ object HudOcrParser {
             .replace(pvpNoiseRegex, " ")
             .replace(hpLabelRegex, " ")
 
+        fun shouldExcludeResidual(n: Int): Boolean =
+            (!consumedTimerByStrip && n == timerSec) || (!consumedMovesByStrip && n == moves)
+
         if (score == null && isPvP) {
-            // Prefer plausible scores (>= 10 or standalone 0 only when clearly matched); reject tiny legend digits 1..9
             val rawNums = standaloneNumberRegex.findAll(cleanForScores)
                 .mapNotNull { parseLocaleInt(it.value) }
-                .filter { it in 0..2_000_000 && it != timerSec && it != moves }
+                .filter { it in 0..2_000_000 && !shouldExcludeResidual(it) }
                 .toList()
             val largeNums = if (allowSingleDigitScore) rawNums else rawNums.filter { it >= 10 || it == 0 }
             val chosen = if (largeNums.size >= 2) {
@@ -160,9 +165,14 @@ object HudOcrParser {
             if (chosen.size >= 2) opponentScore = chosen[1]
         } else if (score == null) {
             val minScore = if (allowSingleDigitScore) 0 else 10
-            val largest = standaloneNumberRegex.findAll(cleanForScores)
+            val regex = if (cleanForScores.contains(Regex("""\b\d{1,3} \d{3}\b"""))) {
+                soloSpaceNumberRegex
+            } else {
+                standaloneNumberRegex
+            }
+            val largest = regex.findAll(cleanForScores)
                 .mapNotNull { parseLocaleInt(it.value) }
-                .filter { it in minScore..2_000_000 && it != timerSec && it != moves }
+                .filter { it in minScore..2_000_000 && !shouldExcludeResidual(it) }
                 .maxOrNull()
             if (largest != null) score = largest
         }
@@ -187,11 +197,28 @@ object HudOcrParser {
      * Applies OCR digit lookalike fixes strictly inside numeric tokens.
      */
     fun parseLocaleInt(token: String): Int? {
-        val cleaned = token.trim()
-            .replace(" ", "")
-            .replace('O', '0')
-            .replace('o', '0')
-            .replace('|', '1')
+        val rawTrimmed = token.trim()
+        if (rawTrimmed.isEmpty()) return null
+        val mapped = buildString(rawTrimmed.length) {
+            for (ch in rawTrimmed) {
+                append(
+                    when (ch) {
+                        'O', 'o' -> '0'
+                        '|', 'l', 'I' -> '1'
+                        'S' -> '5'
+                        'B' -> '8'
+                        'G' -> '6'
+                        'Z' -> '2'
+                        else -> ch
+                    }
+                )
+            }
+        }
+        val cleaned = if (Regex("""^\d{1,3}( \d{3})+$""").matches(mapped)) {
+            mapped.replace(" ", "")
+        } else {
+            mapped.replace(" ", "")
+        }
         if (cleaned.isEmpty()) return null
         val digitsOnly = when {
             cleaned.contains('.') && cleaned.contains(',') -> cleaned.replace(".", "").replace(",", "")
@@ -236,8 +263,14 @@ class HudOcrSmoother {
     private val playerHpHistory = ArrayDeque<Int>()
     private val opponentHpHistory = ArrayDeque<Int>()
     private val roundHistory = ArrayDeque<Int>()
+    private val totalRoundsHistory = ArrayDeque<Int>()
 
-    private fun pushAndSmooth(queue: ArrayDeque<Int>, next: Int?, maxJumpRatio: Double? = null): Int? {
+    private fun pushAndSmooth(
+        queue: ArrayDeque<Int>,
+        next: Int?,
+        maxJumpRatio: Double? = null,
+        allowMonotonicClimb: Boolean = false
+    ): Int? {
         if (next == null) return majorityOf(queue)
         val prev = majorityOf(queue) ?: queue.lastOrNull()
         if (prev != null && maxJumpRatio != null && prev > 20) {
@@ -252,7 +285,17 @@ class HudOcrSmoother {
         }
         queue.addLast(next)
         if (queue.size > 3) queue.removeFirst()
-        return majorityOf(queue)
+        if (allowMonotonicClimb && queue.size >= 3) {
+            val a = queue.elementAt(queue.size - 3)
+            val b = queue.elementAt(queue.size - 2)
+            val c = queue.elementAt(queue.size - 1)
+            val ratioOk = maxJumpRatio == null || b <= 20 || kotlin.math.abs(c - b).toDouble() / b <= maxJumpRatio
+            if (a <= b && b < c && ratioOk) {
+                return c
+            }
+        }
+        majorityOf(queue)?.let { return it }
+        return null
     }
 
     private fun majorityOf(queue: ArrayDeque<Int>): Int? {
@@ -263,19 +306,27 @@ class HudOcrSmoother {
     }
 
     fun smooth(raw: HudSnapshot, locks: HudLocks, pipsActive: Boolean): HudSnapshot {
-        val smoothedScore = if (!locks.scoreLocked) pushAndSmooth(scoreHistory, raw.currentScore, maxJumpRatio = 3.0) else null
+        val smoothedScore = if (!locks.scoreLocked) {
+            pushAndSmooth(scoreHistory, raw.currentScore, maxJumpRatio = 3.0, allowMonotonicClimb = true)
+        } else null
         val smoothedTarget = if (!locks.targetLocked) pushAndSmooth(targetHistory, raw.targetScore, maxJumpRatio = 2.0) else null
         // PipReader takes strict priority over OCR moves whenever pips are active
+        if (pipsActive) {
+            movesHistory.clear()
+        }
         val smoothedMoves = if (!locks.movesLocked && !pipsActive) pushAndSmooth(movesHistory, raw.movesRemaining) else null
         val smoothedTimer = if (!locks.timerLocked) raw.timerSeconds ?: majorityOf(timerHistory) else null
         if (!locks.timerLocked && raw.timerSeconds != null) {
             timerHistory.addLast(raw.timerSeconds)
             if (timerHistory.size > 3) timerHistory.removeFirst()
         }
-        val smoothedOppScore = if (!locks.opponentScoreLocked) pushAndSmooth(opponentScoreHistory, raw.opponentScore, maxJumpRatio = 3.0) else null
+        val smoothedOppScore = if (!locks.opponentScoreLocked) {
+            pushAndSmooth(opponentScoreHistory, raw.opponentScore, maxJumpRatio = 3.0, allowMonotonicClimb = true)
+        } else null
         val smoothedPlayerHp = if (!locks.hpLocked) pushAndSmooth(playerHpHistory, raw.playerHp) else null
         val smoothedOppHp = if (!locks.hpLocked) pushAndSmooth(opponentHpHistory, raw.opponentHp) else null
         val smoothedRound = pushAndSmooth(roundHistory, raw.currentRound)
+        val smoothedTotalRounds = pushAndSmooth(totalRoundsHistory, raw.totalRounds) ?: majorityOf(totalRoundsHistory)
 
         return HudSnapshot(
             currentScore = smoothedScore,
@@ -287,7 +338,7 @@ class HudOcrSmoother {
             playerHp = smoothedPlayerHp,
             opponentHp = smoothedOppHp,
             currentRound = smoothedRound,
-            totalRounds = raw.totalRounds,
+            totalRounds = smoothedTotalRounds,
             rawTextPreview = raw.rawTextPreview
         )
     }
@@ -301,5 +352,6 @@ class HudOcrSmoother {
         playerHpHistory.clear()
         opponentHpHistory.clear()
         roundHistory.clear()
+        totalRoundsHistory.clear()
     }
 }

@@ -148,12 +148,29 @@ enum class ThermalLevel(
     val mcRound1Samples: Int,
     val mcRound2Samples: Int,
     val finalists: Int,
-    val timeBudgetMs: Long
+    val timeBudgetMs: Long,
+    val budgetScale: Double = 1.0,
+    val mcScale: Double = 1.0
 ) {
-    NORMAL("Normal", 8, 20, 4, 480L),
-    LIGHT("Hangat Ringan", 4, 12, 3, 360L),
-    MODERATE("Panas Sedang", 3, 8, 2, 260L),
-    SEVERE("Panas Tinggi", 0, 0, 0, 140L)
+    NORMAL("Normal", 8, 20, 4, 480L, budgetScale = 1.0, mcScale = 1.0),
+    LIGHT("Hangat Ringan", 4, 12, 3, 360L, budgetScale = 0.75, mcScale = 0.60),
+    MODERATE("Panas Sedang", 3, 8, 2, 260L, budgetScale = 0.55, mcScale = 0.40),
+    SEVERE("Panas Tinggi", 0, 0, 0, 140L, budgetScale = 0.30, mcScale = 0.0);
+
+    fun effectiveBudgetMs(preset: EngineSpeedPreset): Long =
+        kotlin.math.round(preset.budgetMs * budgetScale).toLong().coerceAtLeast(100L)
+
+    fun effectiveMcR1(preset: EngineSpeedPreset): Int =
+        if (this == SEVERE || preset.mcRound1Samples <= 0) 0
+        else kotlin.math.round(preset.mcRound1Samples * mcScale).toInt().coerceAtLeast(1)
+
+    fun effectiveMcR2(preset: EngineSpeedPreset): Int =
+        if (this == SEVERE || preset.mcRound2Samples <= 0) 0
+        else kotlin.math.round(preset.mcRound2Samples * mcScale).toInt().coerceAtLeast(1)
+
+    fun effectiveFinalists(preset: EngineSpeedPreset): Int =
+        if (this == SEVERE || preset.finalists <= 0) 0
+        else kotlin.math.round(preset.finalists * budgetScale).toInt().coerceAtLeast(1)
 }
 
 data class KillSwitchConfig(

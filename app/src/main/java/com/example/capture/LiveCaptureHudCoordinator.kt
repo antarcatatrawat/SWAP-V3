@@ -12,6 +12,7 @@ import com.example.model.MoveSource
 import com.example.model.OfficialModeCatalog
 import com.example.model.PieceColor
 import com.example.vision.BoosterStabilityTracker
+import com.example.vision.ColorProfileKind
 import com.example.vision.HudFingerprint
 import com.example.vision.HudOcrReader
 import com.example.vision.HudOcrSmoother
@@ -26,6 +27,7 @@ import com.example.vision.PerkStabilityTracker
 import com.example.vision.PipReader
 import com.example.vision.PipStabilityTracker
 import com.example.vision.RoiTrackingStatus
+import com.example.vision.VisualLoadoutMatcher
 
 internal data class HudPassResult(
     val effectiveMode: GameMode,
@@ -77,6 +79,12 @@ internal class LiveCaptureHudCoordinator(
     private var pendingUpwardStreak: Int = 0
     private var lastSeenRound: Int? = null
     private var lastSeenScore: Int? = null
+    private var pendingLocatedStrip: NormalizedPipStrip? = null
+    private var pendingLocatedStripStreak: Int = 0
+    private var oppScoreClimbCueUntilMs: Long = 0L
+    private var lastObservedOppScore: Int? = null
+    private var lastObservedPlayerScoreForOppCue: Int? = null
+    private var lastObservedMovesForOppCue: Int? = null
 
     private fun resetMoveGuardState() {
         lastKnownValidMoves = null
@@ -163,27 +171,45 @@ internal class LiveCaptureHudCoordinator(
         lastObservedMushrooms = false
         visualOppTurnStreak = 0
         visualOppTurnStartedMs = 0L
+        oppScoreClimbCueUntilMs = 0L
+        lastObservedOppScore = null
+        lastObservedPlayerScoreForOppCue = null
+        lastObservedMovesForOppCue = null
         resetMoveGuardState()
         ocrBurstUntilMs = nowMs + 2_500L
         activeStrip = null
+        pendingLocatedStrip = null
+        pendingLocatedStripStreak = 0
     }
 
     fun onRoiShifted() {
         activeStrip = null
+        pendingLocatedStrip = null
+        pendingLocatedStripStreak = 0
         pipTracker.reset()
     }
 
     fun resetForResize() {
         activeStrip = null
+        pendingLocatedStrip = null
+        pendingLocatedStripStreak = 0
         pipTracker.reset()
         lastVisualHud = null
         visualOppTurnStreak = 0
         visualOppTurnStartedMs = 0L
         lastOpponentBannerSeenMs = 0L
+        oppScoreClimbCueUntilMs = 0L
+        lastObservedOppScore = null
+        lastObservedPlayerScoreForOppCue = null
+        lastObservedMovesForOppCue = null
     }
 
     fun onTransitionedOutOfLobby(nowMs: Long) {
         ocrBurstUntilMs = nowMs + 2_500L
+    }
+
+    fun triggerTransitionOcrBurst(nowMs: Long) {
+        ocrBurstUntilMs = maxOf(ocrBurstUntilMs, nowMs + 1_600L)
     }
 
     fun onLobbyUnlockedReset() {
@@ -193,6 +219,10 @@ internal class LiveCaptureHudCoordinator(
         matchLock.onLobbyEntered()
         modeStabilityTracker.reset()
         lastObservedBoardColors = null
+        oppScoreClimbCueUntilMs = 0L
+        lastObservedOppScore = null
+        lastObservedPlayerScoreForOppCue = null
+        lastObservedMovesForOppCue = null
         resetMoveGuardState()
     }
 
@@ -201,6 +231,10 @@ internal class LiveCaptureHudCoordinator(
         perkTracker.reset()
         modeStabilityTracker.reset()
         lastObservedBoardColors = null
+        oppScoreClimbCueUntilMs = 0L
+        lastObservedOppScore = null
+        lastObservedPlayerScoreForOppCue = null
+        lastObservedMovesForOppCue = null
         resetMoveGuardState()
     }
 
@@ -219,8 +253,14 @@ internal class LiveCaptureHudCoordinator(
         matchLock.resetForNewSession()
         visualOppTurnStreak = 0
         visualOppTurnStartedMs = 0L
+        oppScoreClimbCueUntilMs = 0L
+        lastObservedOppScore = null
+        lastObservedPlayerScoreForOppCue = null
+        lastObservedMovesForOppCue = null
         resetMoveGuardState()
         activeStrip = null
+        pendingLocatedStrip = null
+        pendingLocatedStripStreak = 0
     }
 
     fun close() {
@@ -248,24 +288,40 @@ internal class LiveCaptureHudCoordinator(
         var strategy = StrategyProfileResolver.resolve(effectiveMode, st.effectiveParams)
         var invalidatedDigest = false
 
-        if (activeStrip == null && strategy.hasMoveLimit && !isVeryDark) {
-            val located = PipReader.autoLocateStrip(pixels, w, h, activeRoi)
-            if (located != null) {
-                activeStrip = located
-                LiveCaptureSessionBus.updateConfig(preserveLiveParams = true) { it.copy(pipStrip = located) }
-                store.update { it.copy(pipStrip = located) }
-            }
-        }
-        val pipResult = activeStrip?.let { strip ->
-            val reading = PipReader.readStrip(pixels, w, h, strip)
-            pipTracker.observe(reading, st.hudLocks.movesLocked)
-        }
-
         val controlMask = st.controlWindowRect
         val markerMasks = st.markerExcludeRects
         val allHudExcludes = buildList {
             controlMask?.let(::add)
             addAll(markerMasks)
+        }
+
+        if (activeStrip == null && strategy.hasMoveLimit && !isVeryDark) {
+            val located = PipReader.autoLocateStrip(pixels, w, h, activeRoi, excludeRects = allHudExcludes)
+            if (located != null) {
+                val prev = pendingLocatedStrip
+                val isConsistent = prev != null &&
+                    prev.totalSlots == located.totalSlots &&
+                    kotlin.math.abs(prev.startX - located.startX) <= 0.02f &&
+                    kotlin.math.abs(prev.startY - located.startY) <= 0.02f &&
+                    kotlin.math.abs(prev.endX - located.endX) <= 0.02f &&
+                    kotlin.math.abs(prev.endY - located.endY) <= 0.02f
+                pendingLocatedStrip = located
+                pendingLocatedStripStreak = if (isConsistent) pendingLocatedStripStreak + 1 else 1
+                if (pendingLocatedStripStreak >= 2) {
+                    activeStrip = located
+                    pendingLocatedStrip = null
+                    pendingLocatedStripStreak = 0
+                    LiveCaptureSessionBus.updateConfig(preserveLiveParams = true) { it.copy(pipStrip = located) }
+                    store.update { it.copy(pipStrip = located) }
+                }
+            } else {
+                pendingLocatedStrip = null
+                pendingLocatedStripStreak = 0
+            }
+        }
+        val pipResult = activeStrip?.let { strip ->
+            val reading = PipReader.readStrip(pixels, w, h, strip, excludeRects = allHudExcludes)
+            pipTracker.observe(reading, st.hudLocks.movesLocked)
         }
 
         val visualHud = if (!isVeryDark) {
@@ -275,7 +331,8 @@ internal class LiveCaptureHudCoordinator(
                 imageHeight = h,
                 roi = activeRoi,
                 excludeRect = controlMask,
-                excludeRects = markerMasks
+                excludeRects = markerMasks,
+                isColorBlindAssist = (st.activeProfile == ColorProfileKind.ASSIST)
             ).also { lastVisualHud = it }
         } else {
             lastVisualHud ?: HudVisualScanResult()
@@ -286,7 +343,10 @@ internal class LiveCaptureHudCoordinator(
         val lockSnapNow = matchLock.current()
         val ocrIntervalMs = if (nowMs < ocrBurstUntilMs || isLobbyLikeNow || !lockSnapNow.isHardLocked) 420L else 1200L
         var hudMetricsUpdated = false
-        val stabilizedPerksPreview = perkTracker.observe(visualHud, isVeryDark = isVeryDark)
+        val stabilizedPerksPreview = perkTracker.observe(
+            visual = visualHud,
+            isVeryDark = isVeryDark || lastUnknownRatio > BoardStabilityThresholds.MAX_READABLE_UNKNOWN_RATIO
+        )
 
         if (nowMs - lastOcrTimeMs >= ocrIntervalMs || forceOcr) {
             lastOcrTimeMs = nowMs
@@ -374,13 +434,23 @@ internal class LiveCaptureHudCoordinator(
                 perk1Available = stabilizedPerksPreview.perk1Available,
                 perk2Available = stabilizedPerksPreview.perk2Available
             )
+            val visualFusedLoadoutDet = if (st.isAutoLoadoutPinned) {
+                rawLoadoutDet
+            } else {
+                VisualLoadoutMatcher.fuseDetectionWithVisual(
+                    ocrDetection = rawLoadoutDet,
+                    boosterSig = visualHud.boosterIconSig,
+                    perk1Sig = visualHud.perk1IconSig,
+                    perk2Sig = visualHud.perk2IconSig
+                )
+            }
 
             val isBoardVisibleNow = !isLobbyLike && lastUnknownRatio <= BoardStabilityThresholds.MAX_READABLE_UNKNOWN_RATIO
             val lockStep = matchLock.observe(
                 isLobbyScreen = isLobbyLike,
                 isBoardVisible = isBoardVisibleNow,
                 rawModeClass = stabilityObservedMode,
-                rawLoadout = rawLoadoutDet,
+                rawLoadout = visualFusedLoadoutDet,
                 observedDistinctColors = lastObservedBoardColors,
                 nowMs = nowMs
             )
@@ -613,6 +683,7 @@ internal class LiveCaptureHudCoordinator(
             curParams.targetScore != null && curScore != null && curScore >= curParams.targetScore
         val hasExtraMoveSignal = (freshStateAfterHud.primaryRecommendation?.simulation?.extraMoveCount ?: 0) > 0 &&
             curScore != null && prevScore != null && curScore > prevScore
+        val prevValidMovesBeforeGuard = lastKnownValidMoves
         val guardedMovesForReadiness = evaluateZeroMovesGuard(
             moves = curParams.movesRemaining,
             movesLocked = freshStateAfterHud.hudLocks.movesLocked,
@@ -661,6 +732,31 @@ internal class LiveCaptureHudCoordinator(
             }
         }
 
+        val curOppScore = curParams.opponentScore
+        val oppScoreClimbedWhilePlayerFrozen = strategy.isPvpOpponentActive &&
+            !isVeryDark &&
+            curOppScore != null &&
+            lastObservedOppScore != null &&
+            curOppScore > lastObservedOppScore!! &&
+            (lastObservedPlayerScoreForOppCue == null || curScore <= lastObservedPlayerScoreForOppCue!!) &&
+            (lastObservedMovesForOppCue == null || guardedMovesForReadiness == null || guardedMovesForReadiness >= lastObservedMovesForOppCue!!)
+        if (oppScoreClimbedWhilePlayerFrozen) {
+            oppScoreClimbCueUntilMs = nowMs + 3_200L
+        }
+        if (curOppScore != null) {
+            lastObservedOppScore = curOppScore
+        }
+        lastObservedPlayerScoreForOppCue = curScore
+        lastObservedMovesForOppCue = guardedMovesForReadiness
+
+        val playerMovedOrScored = (curScore > prevScore) ||
+            (prevValidMovesBeforeGuard != null && guardedMovesForReadiness != null && guardedMovesForReadiness < prevValidMovesBeforeGuard)
+        if (playerMovedOrScored) {
+            visualOppTurnStreak = 0
+            visualOppTurnStartedMs = 0L
+            oppScoreClimbCueUntilMs = 0L
+        }
+
         val isOpponentTurnNow = updateOpponentTurnState(
             isVeryDark = isVeryDark,
             isOpponentTurnVisual = visualHud.isOpponentTurnVisual,
@@ -687,10 +783,12 @@ internal class LiveCaptureHudCoordinator(
         nowMs: Long
     ): Boolean {
         val isOpponentBanner = !isVeryDark && lastOpponentBannerSeenMs > 0L && (nowMs - lastOpponentBannerSeenMs) < 2_600L
+        val isOppScoreClimbCue = !isVeryDark && oppScoreClimbCueUntilMs > nowMs
         if (isVeryDark) {
             // Do not advance opponent-turn streak using stale cached visualHud during dark frames
             visualOppTurnStreak = 0
             visualOppTurnStartedMs = 0L
+            oppScoreClimbCueUntilMs = 0L
         } else if (isOpponentTurnVisual) {
             visualOppTurnStreak++
             if (visualOppTurnStartedMs == 0L) visualOppTurnStartedMs = nowMs
@@ -700,7 +798,7 @@ internal class LiveCaptureHudCoordinator(
         }
         val visualOppConfirmed = !isVeryDark && visualOppTurnStreak >= 2 &&
             (visualOppTurnStartedMs == 0L || (nowMs - visualOppTurnStartedMs) < OPPONENT_VISUAL_TIMEOUT_MS)
-        return isPvpOpponentActive && (isOpponentBanner || visualOppConfirmed)
+        return isPvpOpponentActive && (isOpponentBanner || visualOppConfirmed || isOppScoreClimbCue)
     }
 
     internal fun evaluateZeroMovesGuard(

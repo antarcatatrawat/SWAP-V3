@@ -52,7 +52,8 @@ data class MoveRecommendation(
     val pvpDenialPenalty: Double = 0.0,
     val engineTags: List<String> = emptyList(),
     val scoreBreakdown: String = "",
-    val uncertainInputPenalty: Double = 0.0
+    val uncertainInputPenalty: Double = 0.0,
+    val winProbability: Double? = null
 )
 
 sealed interface EvaluationResult {
@@ -205,10 +206,10 @@ object RecommendationEngineV2 {
         } else {
             killSwitch.speedPreset
         }
-        val effectiveBudgetMs = minOf(activePreset.budgetMs, thermalLevel.timeBudgetMs)
-        val effectiveMcR1 = if (thermalLevel == ThermalLevel.SEVERE) 0 else minOf(activePreset.mcRound1Samples, thermalLevel.mcRound1Samples)
-        val effectiveMcR2 = if (thermalLevel == ThermalLevel.SEVERE) 0 else minOf(activePreset.mcRound2Samples, thermalLevel.mcRound2Samples)
-        val effectiveFinalists = minOf(activePreset.finalists, thermalLevel.finalists)
+        val effectiveBudgetMs = thermalLevel.effectiveBudgetMs(activePreset)
+        val effectiveMcR1 = thermalLevel.effectiveMcR1(activePreset)
+        val effectiveMcR2 = thermalLevel.effectiveMcR2(activePreset)
+        val effectiveFinalists = thermalLevel.effectiveFinalists(activePreset)
         val deadlineNanos = startNanos + effectiveBudgetMs * 1_000_000L
 
         val boardSig = board.signature()
@@ -230,6 +231,12 @@ object RecommendationEngineV2 {
         val usedCache = cachedBase != null
 
         val loadout = LoadoutStrategyContext.from(mode, params, strategy)
+        val transpositionTable = if (!usedCache) ZobristTranspositionTable(512) else null
+        val opponentSkillModel = when {
+            strategy.effectiveModeId == "booster_clash" || params.stakesMultiplier >= 3 -> OpponentSkillModel.COMPETITIVE
+            strategy.effectiveModeId == "party" -> OpponentSkillModel.CASUAL
+            else -> OpponentSkillModel.STANDARD
+        }
         var degradedReason: String? = null
         var depthReached = 1
         var earlyExit = false
@@ -357,11 +364,12 @@ object RecommendationEngineV2 {
                 synchronized(simCache) { simCache[cacheKey] = candidates }
             }
         } else if (!usedCache) {
-            // Stage 2: Lean deterministic 2-Ply Beam (Top-K only, zero thread overhead)
+            // Stage 2: Lean deterministic 2-Ply (and opportunistic 3-Ply) Beam with Zobrist TT
             if (killSwitch.enableBeam2Ply && System.nanoTime() < deadlineNanos) {
                 val beamTargets = sortedBase.take(activePreset.beamTopK)
                 val beamMap = HashMap<SwapPair, Double>(beamTargets.size)
                 var beamCompleted = true
+                val allow3Ply = activePreset == EngineSpeedPreset.DEEP
                 for (cand in beamTargets) {
                     if (System.nanoTime() >= deadlineNanos) {
                         degradedReason = "Batas waktu ${effectiveBudgetMs} ms (2-Ply)"
@@ -369,12 +377,22 @@ object RecommendationEngineV2 {
                         break
                     }
                     if (keepsTurnAfterMove(strategy, params, cand.sim)) {
-                        val bonus = computeLeanBeam2PlyBonus(cand, mode, params, strategy, deadlineNanos)
+                        val (bonus, reached3Ply) = computeLeanBeamBonus(
+                            cand = cand,
+                            mode = mode,
+                            params = params,
+                            strategy = strategy,
+                            deadlineNanos = deadlineNanos,
+                            totalBudgetMs = effectiveBudgetMs,
+                            allow3Ply = allow3Ply,
+                            tt = transpositionTable
+                        )
                         beamMap[cand.pair.canonical()] = bonus
+                        if (reached3Ply) depthReached = maxOf(depthReached, 3)
                     }
                 }
                 if (beamMap.isNotEmpty()) {
-                    depthReached = 2
+                    depthReached = maxOf(depthReached, 2)
                     candidates = candidates.map { c ->
                         val b = beamMap[c.pair.canonical()]
                         if (b != null) c.copy(beam2PlyBonus = b) else c
@@ -385,7 +403,7 @@ object RecommendationEngineV2 {
                 }
             }
 
-            // Stage 3: Compact Successive Halving Monte Carlo (CRN)
+            // Stage 3: Stratified + Antithetic Successive Halving Monte Carlo with UCB/LCB Racing
             val canRunMc = killSwitch.enableMonteCarlo && effectiveMcR1 > 0 && System.nanoTime() < deadlineNanos
             if (canRunMc) {
                 val mcBeamR1 = if (killSwitch.enableBeam2Ply) minOf(activePreset.mcBeamR1Samples, effectiveMcR1) else 0
@@ -418,7 +436,9 @@ object RecommendationEngineV2 {
                         deadlineNanos = deadlineNanos,
                         maxBeamSamples = mcBeamR1,
                         maxBeamFollowCheck = mcBeamFollowLimit,
-                        maxExpectimaxSamples = mcExpectimaxR1
+                        maxExpectimaxSamples = mcExpectimaxR1,
+                        transpositionTable = transpositionTable,
+                        opponentSkillModel = opponentSkillModel
                     )
                     if (m.sampleCount != effectiveMcR1) {
                         degradedReason = "Batas waktu ${effectiveBudgetMs} ms (MC R1)"
@@ -429,16 +449,28 @@ object RecommendationEngineV2 {
                 }
 
                 if (round1.size == prePool.size && effectiveMcR2 > 0 && effectiveFinalists > 0) {
-                    val finalists = round1
-                        .sortedWith(searchComparator(strategy, weights))
-                        .take(effectiveFinalists.coerceAtLeast(2))
+                    val sortedR1 = round1.sortedWith(searchComparator(strategy, weights))
+                    val finalists = sortedR1.take(effectiveFinalists.coerceAtLeast(2))
                     val round2 = ArrayList<BaseCandidate>(finalists.size)
                     var completedAll = true
-                    for (cand in finalists) {
+                    // Track LCB of confirmed #1 finalist for UCB/LCB racing early termination on inferior options
+                    var top1LcbScore = Double.NEGATIVE_INFINITY
+                    for ((idx, cand) in finalists.withIndex()) {
                         if (System.nanoTime() >= deadlineNanos) {
                             degradedReason = "Batas waktu ${effectiveBudgetMs} ms (MC R2)"
                             completedAll = false
                             break
+                        }
+                        if (idx >= 2 && top1LcbScore.isFinite()) {
+                            val r1Mc = cand.mc
+                            if (r1Mc != null) {
+                                val r1UcbUnified = computeCoreUtility(cand, strategy, weights, mcOverride = r1Mc.copy(pointsMean = r1Mc.ucb90))
+                                if (r1UcbUnified + 6.0 < top1LcbScore) {
+                                    // UCB of remaining candidate sits cleanly below confirmed R2 LCB of #1: preserve R1 precision & race out
+                                    round2 += cand
+                                    continue
+                                }
+                            }
                         }
                         val m2 = MonteCarloRefill.evaluateCandidate(
                             board = board,
@@ -454,7 +486,9 @@ object RecommendationEngineV2 {
                             deadlineNanos = deadlineNanos,
                             maxBeamSamples = mcBeamR2,
                             maxBeamFollowCheck = mcBeamFollowLimit,
-                            maxExpectimaxSamples = mcExpectimaxR2
+                            maxExpectimaxSamples = mcExpectimaxR2,
+                            transpositionTable = transpositionTable,
+                            opponentSkillModel = opponentSkillModel
                         )
                         if (m2.sampleCount != effectiveMcR2) {
                             degradedReason = "Batas waktu ${effectiveBudgetMs} ms (MC R2)"
@@ -462,7 +496,10 @@ object RecommendationEngineV2 {
                             break
                         }
                         if (m2.beam2PlyEv > 0.0) depthReached = maxOf(depthReached, 2)
-                        round2 += cand.copy(mc = m2)
+                        val updated = cand.copy(mc = m2)
+                        round2 += updated
+                        val candLcbUnified = computeCoreUtility(updated, strategy, weights, mcOverride = m2.copy(pointsMean = m2.lcb90))
+                        if (candLcbUnified > top1LcbScore) top1LcbScore = candLcbUnified
                     }
                     // Preserve Round 1 MC stats for non-finalists while overlaying higher-sample Round 2 finalists
                     val mergedMap = LinkedHashMap<SwapPair, BaseCandidate>(round1.size)
@@ -478,7 +515,7 @@ object RecommendationEngineV2 {
                         degradedReason = degradedReason ?: "Degradasi ke jalur deterministik (${activePreset.label})"
                     }
                 }
-            } else if (killSwitch.enableMonteCarlo && activePreset == EngineSpeedPreset.BALANCED && effectiveMcR1 == 0) {
+            } else if (killSwitch.enableMonteCarlo && activePreset != EngineSpeedPreset.FLASH && effectiveMcR1 == 0) {
                 degradedReason = "Adaptasi termal aktif — jalur deterministik"
             }
 
@@ -496,7 +533,15 @@ object RecommendationEngineV2 {
                     if (!keepsTurnAfterMove(strategy, params, cand.sim) &&
                         (cand.mc?.opponentExpectimaxPenalty ?: 0.0) <= 0.0
                     ) {
-                        denialMap[cand.pair.canonical()] = computeFastPvpDenialPenalty(cand, mode, params, strategy, deadlineNanos)
+                        denialMap[cand.pair.canonical()] = computeFastPvpDenialPenalty(
+                            cand = cand,
+                            mode = mode,
+                            params = params,
+                            strategy = strategy,
+                            deadlineNanos = deadlineNanos,
+                            tt = transpositionTable,
+                            opponentSkillModel = opponentSkillModel
+                        )
                     }
                 }
                 if (denialMap.isNotEmpty()) {
@@ -589,7 +634,9 @@ object RecommendationEngineV2 {
                 strategyProfile = strategy,
                 loadoutContext = loadout,
                 perkAdvice = perkAdvice,
-                boosterTarget = rawBoosterTarget
+                boosterTarget = rawBoosterTarget,
+                topMcEv = top1?.pointsEv,
+                topWinProb = top1?.winProbability
             )
         } else {
             TimingAdvice("Timing: Nonaktif", "Di-nonaktifkan via pengaturan kill-switch.")
@@ -626,13 +673,22 @@ object RecommendationEngineV2 {
         )
     }
 
-    private fun computeLeanBeam2PlyBonus(
+    private fun computeLeanBeamBonus(
         cand: BaseCandidate,
         mode: GameMode,
         params: EventParameters,
         strategy: StrategyProfile,
-        deadlineNanos: Long
-    ): Double {
+        deadlineNanos: Long,
+        totalBudgetMs: Long,
+        allow3Ply: Boolean,
+        tt: ZobristTranspositionTable?
+    ): Pair<Double, Boolean> {
+        val boardSig = cand.sim.finalBoard.signature()
+        val modHash = params.physicalModifierHash()
+        val ttKey = tt?.makeKey(boardSig, modHash, 10)
+        val cached = if (ttKey != null) tt.get(ttKey) else null
+        if (cached != null) return cached to false
+
         val followSwaps = MonteCarloRefill.enumeratePrioritizedLegalSwaps(
             board = cand.sim.finalBoard,
             squareMatchEnabled = strategy.squareMatchEnabled,
@@ -640,8 +696,12 @@ object RecommendationEngineV2 {
             merge2Enabled = strategy.merge2Enabled,
             maxCheck = 5
         )
-        if (followSwaps.isEmpty()) return 0.0
+        if (followSwaps.isEmpty()) {
+            if (ttKey != null) tt.put(ttKey, 0.0)
+            return 0.0 to false
+        }
         var best = 0.0
+        var bestFollowSim: SimulationResult? = null
         for (follow in followSwaps) {
             if (System.nanoTime() >= deadlineNanos) break
             val fSim = CascadeSimulator.simulateSwap(
@@ -658,9 +718,49 @@ object RecommendationEngineV2 {
             val specialVal = fSim.createdSpecials.sumOf { 14.0 * specialValueMultiplier(it) }
             val score = pts + fSim.extraMoveCount * 18.0 + specialVal +
                 if (fSim.isSpecialComboSwap) 32.0 else 0.0
-            if (score > best) best = score
+            if (score > best) {
+                best = score
+                bestFollowSim = fSim
+            }
         }
-        return best * 0.35
+        var total = best * 0.35
+        var reached3Ply = false
+        val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+        if (allow3Ply && bestFollowSim != null &&
+            bestFollowSim.extraMoveCount > 0 &&
+            remainingMs > (totalBudgetMs * 0.38).toLong()
+        ) {
+            val ply3Swaps = MonteCarloRefill.enumeratePrioritizedLegalSwaps(
+                board = bestFollowSim.finalBoard,
+                squareMatchEnabled = strategy.squareMatchEnabled,
+                extraMoveMinMatch = strategy.extraMoveMinMatch,
+                merge2Enabled = strategy.merge2Enabled,
+                maxCheck = 3
+            )
+            var best3 = 0.0
+            for (p3 in ply3Swaps) {
+                if (System.nanoTime() >= deadlineNanos) break
+                val s3 = CascadeSimulator.simulateSwap(
+                    board = bestFollowSim.finalBoard,
+                    pair = p3,
+                    mode = mode,
+                    params = params,
+                    maxCascadeDepth = 1,
+                    refillRng = null,
+                    strategyProfile = strategy,
+                    deadlineNanos = deadlineNanos
+                )
+                val pts3 = if (strategy.capsScoreAtCheckpoint) s3.cappedCheckpointPoints else s3.directPoints
+                val v3 = pts3 + s3.extraMoveCount * 16.0 + if (s3.isSpecialComboSwap) 28.0 else 0.0
+                if (v3 > best3) best3 = v3
+            }
+            if (best3 > 0.0) {
+                total += best3 * 0.14
+                reached3Ply = true
+            }
+        }
+        if (ttKey != null && !reached3Ply) tt.put(ttKey, total)
+        return total to reached3Ply
     }
 
     private fun computeFastPvpDenialPenalty(
@@ -668,8 +768,15 @@ object RecommendationEngineV2 {
         mode: GameMode,
         params: EventParameters,
         strategy: StrategyProfile,
-        deadlineNanos: Long
+        deadlineNanos: Long,
+        tt: ZobristTranspositionTable? = null,
+        opponentSkillModel: OpponentSkillModel = OpponentSkillModel.STANDARD
     ): Double {
+        val sig = cand.sim.finalBoard.signature()
+        val ttKey = tt?.makeKey(sig, params.physicalModifierHash(), 20)
+        val cached = if (ttKey != null) tt.get(ttKey) else null
+        if (cached != null) return cached * PVP_DENIAL_WEIGHT
+
         val oppSwaps = MonteCarloRefill.enumeratePrioritizedLegalSwaps(
             board = cand.sim.finalBoard,
             squareMatchEnabled = strategy.squareMatchEnabled,
@@ -677,8 +784,11 @@ object RecommendationEngineV2 {
             merge2Enabled = strategy.merge2Enabled,
             maxCheck = 4
         )
-        if (oppSwaps.isEmpty()) return 0.0
-        var worst = 0.0
+        if (oppSwaps.isEmpty()) {
+            if (ttKey != null) tt.put(ttKey, 0.0)
+            return 0.0
+        }
+        val dangers = ArrayList<Double>(oppSwaps.size)
         for (opp in oppSwaps) {
             if (System.nanoTime() >= deadlineNanos) break
             val oSim = CascadeSimulator.simulateSwap(
@@ -691,10 +801,11 @@ object RecommendationEngineV2 {
                 strategyProfile = strategy,
                 deadlineNanos = deadlineNanos
             )
-            val pts = computeOpponentDangerScore(oSim, strategy)
-            if (pts > worst) worst = pts
+            dangers += computeOpponentDangerScore(oSim, strategy)
         }
-        return worst * PVP_DENIAL_WEIGHT
+        val combined = opponentSkillModel.combineReplies(dangers.sortedDescending())
+        if (ttKey != null) tt.put(ttKey, combined)
+        return combined * PVP_DENIAL_WEIGHT
     }
 
     internal const val PVP_DENIAL_WEIGHT = 0.30
@@ -727,11 +838,15 @@ object RecommendationEngineV2 {
         // Stage 1a: Ultra-fast O(1)-per-pair full-board pre-scan sorted by tactical priority.
         // Guarantees Combos, 5-match Lightning, T/L Bombs, 2x2 Squares, Arrows, and Double-Matches
         // are always simulated first even under tight Flash/thermal time budgets.
+        val colorCrystalsActive = com.example.model.ModifierId.COLOR_CRYSTALS in strategy.effectiveModifiers ||
+            strategy.effectiveModeId == "color_crystals"
         val prioritizedShapes = MatchDetector.enumeratePrioritizedSwapShapes(
             board = board,
             squareMatchEnabled = strategy.squareMatchEnabled,
             extraMoveMinMatch = strategy.extraMoveMinMatch,
-            merge2Enabled = strategy.merge2Enabled
+            merge2Enabled = strategy.merge2Enabled,
+            colorCrystalsActive = colorCrystalsActive,
+            antiGravity = strategy.antiGravity
         )
         val seenPairs = if (strategy.anyMove) HashSet<SwapPair>(prioritizedShapes.size * 2 + 8) else null
         for (shape in prioritizedShapes) {
@@ -1161,8 +1276,30 @@ object RecommendationEngineV2 {
             0.0
         }
 
-        val totalUtility = baseScore + modAdj.utilityDelta + mcBonus + cand.positionalBonus +
-            effectiveBeamBonus + loadoutAdj + extraMoveUrgencyDelta - effectivePvpPenalty - redundantChargePenalty
+        val mcChainTailBonus = if (mc != null && mc.sampleCount > 0) {
+            (mc.specialChainMean * 3.5 + mc.extraMoveChainEv * 8.0 + (mc.chainDepthMean - 1.0).coerceAtLeast(0.0) * 1.8)
+        } else 0.0
+
+        val winProbEv = if (strategy.capsScoreAtCheckpoint) {
+            maxOf(mc?.pointsMean ?: 0.0, sim.directPoints.toDouble())
+        } else {
+            mc?.pointsMean ?: sim.directPoints.toDouble()
+        }
+        val winProbability = computeEndgameWinProbability(
+            mode = mode,
+            params = params,
+            strategy = strategy,
+            evPoints = winProbEv,
+            stdDev = mc?.pointsStdDev ?: 8.0,
+            oppDanger = effectivePvpPenalty / PVP_DENIAL_WEIGHT.coerceAtLeast(0.01),
+            hasExtraMove = sim.extraMoveCount > 0
+        )
+        val endgameWinProbBonus = if (winProbability != null && (zone == MoveZone.LAST || zone == MoveZone.CRITICAL)) {
+            (winProbability - 0.5) * 22.0
+        } else 0.0
+
+        val totalUtility = baseScore + modAdj.utilityDelta + mcBonus + mcChainTailBonus + cand.positionalBonus +
+            effectiveBeamBonus + loadoutAdj + extraMoveUrgencyDelta + endgameWinProbBonus - effectivePvpPenalty - redundantChargePenalty
         val netMoveCost = if (sim.extraMoveCount > 0) 0 else 1
 
         val gap = params.nextCheckpointGap()
@@ -1199,6 +1336,9 @@ object RecommendationEngineV2 {
             if (mc.chainDepthP90 >= 2.5) allReasons += "Ekor chain P90: %.1f".format(mc.chainDepthP90)
             if (mc.opponentExpectimaxPenalty >= 25.0 && strategy.useOpponentExpectimax) allReasons += "Waspada balasan lawan"
         }
+        if (winProbability != null && (zone == MoveZone.LAST || zone == MoveZone.CRITICAL)) {
+            allReasons += "Peluang menang %.0f%%".format(winProbability * 100.0)
+        }
         val allUncertainties = (cand.uncertainties + modAdj.uncertainties).distinct()
 
         val engineTags = buildList {
@@ -1209,6 +1349,7 @@ object RecommendationEngineV2 {
             if (mc != null && mc.sampleCount > 0) add("MC:${mc.sampleCount}")
             if (effectivePvpPenalty > 1.0) add("PvP")
             if (kotlin.math.abs(loadoutAdj) >= 6.0) add("Loadout")
+            if (winProbability != null && (zone == MoveZone.LAST || zone == MoveZone.CRITICAL)) add("P(win)")
         }
         val breakdown = buildString {
             append("Dasar %.0f".format(baseScore))
@@ -1250,8 +1391,64 @@ object RecommendationEngineV2 {
             pvpDenialPenalty = effectivePvpPenalty,
             engineTags = engineTags,
             scoreBreakdown = breakdown,
-            uncertainInputPenalty = cand.uncertainInputPenalty
+            uncertainInputPenalty = cand.uncertainInputPenalty,
+            winProbability = winProbability
         )
+    }
+
+    private fun computeCoreUtility(
+        cand: BaseCandidate,
+        strategy: StrategyProfile,
+        weights: UtilityWeights,
+        mcOverride: MonteCarloMetrics? = cand.mc
+    ): Double {
+        val refPts = if (strategy.capsScoreAtCheckpoint) cand.sim.cappedCheckpointPoints.toDouble() else cand.sim.directPoints.toDouble()
+        val base = if (strategy.capsScoreAtCheckpoint) {
+            cand.baseUtility - (cand.sim.directPoints - cand.sim.cappedCheckpointPoints).coerceAtLeast(0) * weights.directPointWeight
+        } else cand.baseUtility
+        val mcAdj = mcOverride?.takeIf { it.sampleCount > 0 }?.let { m ->
+            (m.pointsMean - refPts).coerceIn(-40.0, 120.0) * 0.9 -
+                m.deadBoardRisk * weights.deadBoardPenalty +
+                m.specialChainMean * 3.5 +
+                m.extraMoveChainEv * 8.0 +
+                (m.chainDepthMean - 1.0).coerceAtLeast(0.0) * 1.8
+        } ?: 0.0
+        return base + cand.positionalBonus + cand.beam2PlyBonus + mcAdj
+    }
+
+    internal fun computeEndgameWinProbability(
+        mode: GameMode,
+        params: EventParameters,
+        strategy: StrategyProfile,
+        evPoints: Double,
+        stdDev: Double,
+        oppDanger: Double,
+        hasExtraMove: Boolean
+    ): Double? {
+        val spread = stdDev.coerceAtLeast(6.0)
+        val movesLeft = params.movesRemaining
+        val gap = params.nextCheckpointGap()
+        if (gap != null && gap > 0 && (strategy.capsScoreAtCheckpoint || movesLeft != null)) {
+            val remainingMovesAfter = ((movesLeft ?: 5) - if (hasExtraMove) 0 else 1).coerceAtLeast(0)
+            val futureExpected = remainingMovesAfter * 14.0
+            val z = (evPoints + futureExpected - gap.toDouble()) / (spread * 1.35 + remainingMovesAfter * 5.0)
+            return (1.0 / (1.0 + kotlin.math.exp(-z.coerceIn(-6.0, 6.0)))).coerceIn(0.02, 0.98)
+        }
+        val oppScore = params.opponentScore
+        if (strategy.isPvpOpponentActive && oppScore != null) {
+            val futureMargin = (params.currentScore + evPoints - oppScore - oppDanger * 0.55)
+            val scale = (spread * 1.5 + 18.0)
+            val z = futureMargin / scale
+            return (1.0 / (1.0 + kotlin.math.exp(-z.coerceIn(-6.0, 6.0)))).coerceIn(0.02, 0.98)
+        }
+        val oppHp = params.opponentHp
+        val playerHp = params.playerHp
+        if (strategy.isHpMode && oppHp != null && playerHp != null) {
+            val dmgMargin = evPoints - oppHp
+            val z = dmgMargin / (spread + 14.0)
+            return (1.0 / (1.0 + kotlin.math.exp(-z.coerceIn(-6.0, 6.0)))).coerceIn(0.02, 0.98)
+        }
+        return null
     }
 
     private fun searchComparator(
@@ -1259,18 +1456,8 @@ object RecommendationEngineV2 {
         weights: UtilityWeights
     ): Comparator<BaseCandidate> =
         Comparator { a, b ->
-            val refA = if (strategy.capsScoreAtCheckpoint) a.sim.cappedCheckpointPoints.toDouble() else a.sim.directPoints.toDouble()
-            val refB = if (strategy.capsScoreAtCheckpoint) b.sim.cappedCheckpointPoints.toDouble() else b.sim.directPoints.toDouble()
-            val baseA = if (strategy.capsScoreAtCheckpoint) {
-                a.baseUtility - (a.sim.directPoints - a.sim.cappedCheckpointPoints).coerceAtLeast(0) * weights.directPointWeight
-            } else a.baseUtility
-            val baseB = if (strategy.capsScoreAtCheckpoint) {
-                b.baseUtility - (b.sim.directPoints - b.sim.cappedCheckpointPoints).coerceAtLeast(0) * weights.directPointWeight
-            } else b.baseUtility
-            val scoreA = baseA + a.positionalBonus + a.beam2PlyBonus +
-                (a.mc?.let { (it.pointsMean - refA).coerceIn(-40.0, 120.0) * 0.9 - it.deadBoardRisk * weights.deadBoardPenalty } ?: 0.0)
-            val scoreB = baseB + b.positionalBonus + b.beam2PlyBonus +
-                (b.mc?.let { (it.pointsMean - refB).coerceIn(-40.0, 120.0) * 0.9 - it.deadBoardRisk * weights.deadBoardPenalty } ?: 0.0)
+            val scoreA = computeCoreUtility(a, strategy, weights)
+            val scoreB = computeCoreUtility(b, strategy, weights)
 
             // Transitive continuous rank key: gentle tactical tier nudge + confidence-deficit weighted penalty
             val adjA = scoreA - a.priorityTier * TIER_SCORE_WEIGHT - a.uncertainInputPenalty
@@ -1412,11 +1599,15 @@ object RecommendationEngineV2 {
     private fun confidenceDeficit(content: CellContent): Double = when (content) {
         is CellContent.ColorPiece -> {
             val base = if (!content.confidence.isFinite()) 0.35 else (MIN_RECOMMENDATION_CONFIDENCE - content.confidence).toDouble()
-            maxOf(base, if (content.uncertainKind) 0.18 else 0.05).coerceIn(0.05, 0.45)
+            val beliefRisk = content.belief?.let { b ->
+                if (b.runnerUpColor != null && b.runnerUpProb >= 0.14f) b.entropyProxy.toDouble() * 0.55 else 0.0
+            } ?: 0.0
+            maxOf(base, if (content.uncertainKind) 0.18 else 0.05, beliefRisk).coerceIn(0.05, 0.48)
         }
         is CellContent.SpecialPiece -> {
             val base = if (!content.confidence.isFinite()) 0.35 else (MIN_RECOMMENDATION_CONFIDENCE - content.confidence).toDouble()
-            base.coerceIn(0.05, 0.45)
+            val beliefRisk = content.belief?.let { b -> (1.0f - b.specialProb).coerceIn(0f, 0.35f).toDouble() * 0.4 } ?: 0.0
+            maxOf(base, beliefRisk).coerceIn(0.05, 0.48)
         }
         CellContent.Empty, CellContent.Unknown -> 0.35
     }
@@ -1426,8 +1617,11 @@ object RecommendationEngineV2 {
         val prime = 0x100000001b3L
         for (cell in board.cells) {
             val code = when (cell) {
-                is CellContent.ColorPiece -> cell.confidence.toBits().toLong() xor
-                    (if (cell.uncertainKind) 0x4000000000000000L else 0L)
+                is CellContent.ColorPiece -> {
+                    val bCode = cell.belief?.let { ((it.runnerUpProb * 100f).toInt().toLong() shl 4) xor (it.runnerUpColor?.ordinal?.toLong() ?: 0L) } ?: 0L
+                    cell.confidence.toBits().toLong() xor
+                        (if (cell.uncertainKind) 0x4000000000000000L else 0L) xor bCode
+                }
                 is CellContent.SpecialPiece -> cell.confidence.toBits().toLong() xor 0x2000000000000000L
                 CellContent.Empty -> 1L
                 CellContent.Unknown -> 2L

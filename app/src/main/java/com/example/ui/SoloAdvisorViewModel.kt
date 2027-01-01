@@ -20,7 +20,10 @@ import com.example.model.CalibrationSnapshot
 import com.example.model.CalibrationStore
 import com.example.model.CellContent
 import com.example.model.CellCoord
+import com.example.model.CellPatchSample
 import com.example.model.ColorBlindAssistOption
+import com.example.model.LocalDatasetStats
+import com.example.model.LocalTrainingDatasetStore
 import com.example.model.EventParameters
 import com.example.model.GameMode
 import com.example.model.KillSwitchConfig
@@ -112,7 +115,8 @@ data class AdvisorUiState(
     val pairFilterOwned: Boolean = false,
     val pairLockedBoosterId: String? = null,
     val pairResults: List<PairRecommendation> = emptyList(),
-    val selectedRecommendationRank: Int = 1
+    val selectedRecommendationRank: Int = 1,
+    val datasetStats: LocalDatasetStats = LocalDatasetStats()
 )
 
 private fun expectedGridDimFor(params: EventParameters, superSizedGridSize: Int): Int {
@@ -143,6 +147,7 @@ private fun defaultStarterManualBoard(dim: Int = 7): BoardState {
 class SoloAdvisorViewModel(application: Application) : AndroidViewModel(application) {
 
     private val store = CalibrationStore(application)
+    private val datasetStore = LocalTrainingDatasetStore(application)
     private val onlineCalibrator = OnlineCalibrator()
 
     private val _uiState = MutableStateFlow(AdvisorUiState())
@@ -201,7 +206,8 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                 calibration = snap.copy(paletteSize = initStrategy.paletteSize),
                 showFairPlayDialog = !snap.fairPlayAcknowledged,
                 pairFilterOwned = snap.inventory.isConfigured,
-                pairResults = initialPairs
+                pairResults = initialPairs,
+                datasetStats = datasetStore.stats()
             )
         }
         syncConfigToBus(initialEntry.baseEngineMode, initialParams, snap.copy(paletteSize = initStrategy.paletteSize))
@@ -1153,13 +1159,42 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         val updatedBoard = board.withCell(coord.row, coord.col, CellContent.ColorPiece(correctedColor, confidence = 1f))
 
         var updatedCal = cur.calibration
+        var nextStats = cur.datasetStats
         if (detail != null) {
-            onlineCalibrator.learnFromUserCorrection(cur.previewProfile, correctedColor, detail.sampledHsv)
+            onlineCalibrator.learnFromUserCorrection(cur.previewProfile, correctedColor, detail.wbCorrectedHsv)
             updatedCal = store.update {
                 it.copy(
                     normalPrototypes = onlineCalibrator.normalPrototypes(),
-                    assistPrototypes = onlineCalibrator.assistPrototypes()
+                    assistPrototypes = onlineCalibrator.assistPrototypes(),
+                    manualCorrectedNormal = onlineCalibrator.manualCorrectedNormalColors(),
+                    manualCorrectedAssist = onlineCalibrator.manualCorrectedAssistColors()
                 )
+            }
+            if (updatedCal.optInLocalDatasetLogging) {
+                val predColor = when (val c = detail.content) {
+                    is CellContent.ColorPiece -> c.color
+                    is CellContent.SpecialPiece -> c.baseColor
+                    else -> null
+                }
+                val saved = datasetStore.recordCellCorrection(
+                    sample = CellPatchSample(
+                        timestampMs = System.currentTimeMillis(),
+                        profile = cur.previewProfile.name,
+                        row = coord.row,
+                        col = coord.col,
+                        rows = board.rows,
+                        cols = board.cols,
+                        rawHsv = detail.sampledHsv,
+                        wbCorrectedHsv = detail.wbCorrectedHsv,
+                        patchLab = com.example.vision.HsvClassifier.hsvToLab(detail.wbCorrectedHsv),
+                        predictedColor = predColor,
+                        predictedConfidence = detail.confidence,
+                        secondMargin = detail.secondMargin,
+                        correctedColor = correctedColor
+                    ),
+                    optInEnabled = true
+                )
+                if (saved) nextStats = datasetStore.stats()
             }
             LiveCaptureSessionBus.notifyCalibrationChanged()
         }
@@ -1169,6 +1204,7 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
                 calibration = updatedCal,
                 previewBoard = updatedBoard,
                 selectedFreezeCoord = null,
+                datasetStats = nextStats,
                 toastMessage = "Sel ${coord.label()} dikoreksi ke ${correctedColor.displayName} & dilatih"
             )
         }
@@ -1388,6 +1424,57 @@ class SoloAdvisorViewModel(application: Application) : AndroidViewModel(applicat
         refreshPairRecommendations()
         _uiState.value.testScreenshotBitmap?.let { runAnalysisOnBitmap(it, autoLocate = false) }
             ?: reEvaluateCurrentPreview()
+    }
+
+    fun setOptInLocalDatasetLogging(enabled: Boolean) {
+        val next = store.update { it.copy(optInLocalDatasetLogging = enabled) }
+        _uiState.update {
+            it.copy(
+                calibration = next,
+                datasetStats = datasetStore.stats(),
+                toastMessage = if (enabled) {
+                    "Pencatatan dataset latih lokal (opt-in) diaktifkan."
+                } else {
+                    "Pencatatan dataset latih lokal dimatikan."
+                }
+            )
+        }
+    }
+
+    fun refreshDatasetStats() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val st = datasetStore.stats()
+            _uiState.update { it.copy(datasetStats = st) }
+        }
+    }
+
+    fun clearLocalDataset() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleared = datasetStore.clearAll()
+            _uiState.update {
+                it.copy(
+                    datasetStats = cleared,
+                    toastMessage = "Dataset latih lokal telah dihapus permanen dari perangkat."
+                )
+            }
+        }
+    }
+
+    fun exportDatasetToUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = runCatching {
+                val json = datasetStore.exportJson()
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
+                    os.write(json.toByteArray(Charsets.UTF_8))
+                } ?: error("Output stream null")
+            }.isSuccess
+            _uiState.update {
+                it.copy(
+                    datasetStats = datasetStore.stats(),
+                    toastMessage = if (ok) "Dataset latih lokal (JSON) berhasil diekspor." else "Gagal mengekspor dataset lokal."
+                )
+            }
+        }
     }
 
     fun exportCalibrationToUri(uri: Uri) {

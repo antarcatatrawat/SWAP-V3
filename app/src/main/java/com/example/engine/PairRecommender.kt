@@ -42,7 +42,8 @@ object PairRecommender {
         lockedBoosterId: String? = null,
         maxResults: Int = 3,
         officialMode: OfficialModeEntry? = null,
-        strategyProfile: StrategyProfile? = null
+        strategyProfile: StrategyProfile? = null,
+        personalOutcomeStats: Map<String, Pair<Int, Double>> = emptyMap()
     ): List<PairRecommendation> {
         val strategy = strategyProfile ?: StrategyProfileResolver.resolve(mode, params, officialMode)
         val unlockedPerks = PerkCatalog.unlockedAt(inventory.trophyCount)
@@ -70,7 +71,14 @@ object PairRecommender {
                 continue
             }
 
-            val bScore = scoreBoosterForContext(booster, mode, params, inventory, strategy)
+            val baseBScore = scoreBoosterForContext(booster, mode, params, inventory, strategy)
+            val bayesBonus = personalOutcomeStats[booster.id]?.let { (games, meanExcess) ->
+                if (games > 0 && meanExcess.isFinite()) {
+                    val shrinkWeight = games.toDouble() / (games.toDouble() + 8.0)
+                    (shrinkWeight * (meanExcess / 12.0)).coerceIn(-8.0, 8.0)
+                } else 0.0
+            } ?: 0.0
+            val bScore = baseBScore + bayesBonus
 
             for (i in perkList.indices) {
                 val p1 = perkList[i]

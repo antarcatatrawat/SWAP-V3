@@ -54,7 +54,9 @@ data class SimulationResult(
     val clearedGreenCount: Int = 0,
     val clearedYellowCount: Int = 0,
     val includesBonusColorEnergy: Boolean = false,
-    val clearedBlockersCount: Int = 0
+    val clearedBlockersCount: Int = 0,
+    val bombsOnRefillSpawned: Int = 0,
+    val colorSpawnSpecialsCreated: Int = 0
 )
 
 object CascadeSimulator {
@@ -90,7 +92,7 @@ object CascadeSimulator {
 
         // Track cumulative metrics across cascade waves
         var curBoard = swappedBoard
-        var totalPoints = 0
+        var totalPointsAcc = 0.0
         var totalDestroyed = 0
         var waves = 0
         var guaranteedWaves = 0
@@ -120,9 +122,13 @@ object CascadeSimulator {
         var lightsUpHit = false
         var firstWaveHasH = false
         var firstWaveHasV = false
+        var bombsOnRefillCount = 0
+        var colorSpawnSpecialsCount = 0
 
         val preferredSpawns = setOf(pair.a, pair.b)
         val bombRadius = if (PermanentMutation.BOMBS_BIGGER_BLAST in params.activeMutations) 2 else 1
+        val bombsOnRefillActive = PermanentMutation.BOMBS_ON_REFILL in params.activeMutations
+        val colorSpawnSpecialActive = PermanentMutation.COLOR_SPAWN_SPECIAL in params.activeMutations
         val autoExplodeNewSpecials = strategy.autoExplodeSpecials
         val colorCrystalsActive = ModifierId.COLOR_CRYSTALS in strategy.effectiveModifiers ||
             strategy.effectiveModeId == "color_crystals"
@@ -151,31 +157,6 @@ object CascadeSimulator {
             if (hasAutoExplode) {
                 waveSeedToClear.addAll(pendingAutoExplode)
                 pendingAutoExplode.clear()
-            }
-
-            if (comboActive) {
-                waveSeedToClear.addAll(activeSpecialTrigger)
-                val spA = originalA.type
-                val spB = originalB.type
-                triggeredSpecials.add(spA)
-                triggeredSpecials.add(spB)
-                val isDoubleLightning = spA == SpecialType.LIGHTNING && spB == SpecialType.LIGHTNING
-                expandComboEffects(
-                    board = curBoard,
-                    pair = pair,
-                    spA = spA,
-                    spB = spB,
-                    bombRadius = bombRadius,
-                    isDoubleLightning = isDoubleLightning,
-                    outToClear = waveSeedToClear,
-                    rng = refillRng,
-                    colorCrystalsActive = colorCrystalsActive
-                )
-                if (isDoubleLightning || spA == SpecialType.LIGHTNING || spB == SpecialType.LIGHTNING ||
-                    spA == SpecialType.FIREWORK || spB == SpecialType.FIREWORK
-                ) {
-                    if (hasDeterministicMode) estimated = true
-                }
             }
 
             var directBlueThisWave = 0
@@ -223,6 +204,26 @@ object CascadeSimulator {
                         baseColor = group.color
                     )
                     createdSpecials += fallbackType
+                } else if (colorSpawnSpecialActive && firstWave) {
+                    val targetColorMatches = group.color in params.energizedColors ||
+                        group.color == params.hotColor ||
+                        group.color == PieceColor.YELLOW ||
+                        group.color == PieceColor.PURPLE
+                    if (targetColorMatches) {
+                        val mutType = if (strategy.lightningStrike) {
+                            SpecialType.LIGHTNING
+                        } else if (group.isVerticalRun && !group.isHorizontalRun) {
+                            SpecialType.ARROW_V
+                        } else {
+                            SpecialType.ARROW_H
+                        }
+                        spawns[group.spawnCoord] = CellContent.SpecialPiece(
+                            type = mutType,
+                            baseColor = group.color
+                        )
+                        createdSpecials += mutType
+                        colorSpawnSpecialsCount++
+                    }
                 }
 
                 // Arcade Man OR Permanent mutation line blasts on match orientation
@@ -293,7 +294,9 @@ object CascadeSimulator {
                 }
 
                 // Color Crush: non-energy match blasts all pieces of the same color on board
-                if (strategy.colorCrushNonEnergy && group.color != PieceColor.RED && group.color != PieceColor.BLUE) {
+                val isCrushFillerColor = group.color in strategy.effectiveFillerColors ||
+                    (strategy.sharedEnergyRed && group.color == PieceColor.RED)
+                if (strategy.colorCrushNonEnergy && !isCrushFillerColor) {
                     for (r in 0 until curBoard.rows) {
                         for (c in 0 until curBoard.cols) {
                             val tc = CellCoord(r, c)
@@ -363,6 +366,31 @@ object CascadeSimulator {
             // Match Masters grants at most 1 extra move per swap turn (no unrealistic stacking)
             if (extraMoves == 0 && waveGrantsExtraMove) extraMoves = 1
 
+            if (comboActive) {
+                waveSeedToClear.addAll(activeSpecialTrigger)
+                val spA = originalA.type
+                val spB = originalB.type
+                triggeredSpecials.add(spA)
+                triggeredSpecials.add(spB)
+                val isDoubleLightning = spA == SpecialType.LIGHTNING && spB == SpecialType.LIGHTNING
+                expandComboEffects(
+                    board = curBoard,
+                    pair = pair,
+                    spA = spA,
+                    spB = spB,
+                    bombRadius = bombRadius,
+                    isDoubleLightning = isDoubleLightning,
+                    outToClear = waveSeedToClear,
+                    rng = refillRng,
+                    colorCrystalsActive = colorCrystalsActive
+                )
+                if (isDoubleLightning || spA == SpecialType.LIGHTNING || spB == SpecialType.LIGHTNING ||
+                    spA == SpecialType.FIREWORK || spB == SpecialType.FIREWORK
+                ) {
+                    if (hasDeterministicMode) estimated = true
+                }
+            }
+
             // BFS Queue propagation for any specials caught in waveSeedToClear (anti-loop!)
             val allToClear = mutableSetOf<CellCoord>()
             val visitedSpecials = mutableSetOf<CellCoord>()
@@ -380,7 +408,7 @@ object CascadeSimulator {
             while (queue.isNotEmpty()) {
                 val coord = queue.removeFirst()
                 val cell = curBoard.cellAt(coord)
-                if (cell is CellContent.SpecialPiece && !cell.blocker.covered && coord !in visitedSpecials) {
+                if (cell is CellContent.SpecialPiece && !cell.blocker.isImmovable && coord !in visitedSpecials) {
                     visitedSpecials.add(coord)
                     triggeredSpecials += cell.type
                     waveTriggeredSpecials += cell.type
@@ -415,69 +443,63 @@ object CascadeSimulator {
                     is CellContent.SpecialPiece -> cell.blocker
                     else -> null
                 } ?: continue
+                if (blocker.isNone) continue
                 val inDirectOrBlastClear = coord in allToClear
                 val colMult = params.columnMultipliers[coord.col] ?: 1f
-                when {
-                    blocker.frozen && !thawRemovesPiece -> {
-                        allToClear.remove(coord)
-                        spawns.remove(coord)
-                        val nextBlocker = blocker.copy(frozen = false)
-                        preservedBlockerUpdates[coord] = when (cell) {
-                            is CellContent.ColorPiece -> cell.copy(blocker = nextBlocker)
-                            is CellContent.SpecialPiece -> cell.copy(blocker = nextBlocker)
-                            else -> cell
-                        }
-                        if (thawedThisWave.add(coord)) thawedCount++
+
+                var nextFrozen = blocker.frozen
+                var nextCovered = blocker.covered
+                var nextLocked = blocker.locked
+                var nextCounter = blocker.counter
+                var preserveTile = false
+
+                if (nextFrozen) {
+                    nextFrozen = false
+                    if (thawedThisWave.add(coord)) thawedCount++
+                    if (!thawRemovesPiece) {
+                        preserveTile = true
                         blockerBonusPoints += 2.0 * colMult * mushroomMult
                     }
-                    blocker.covered -> {
-                        allToClear.remove(coord)
-                        spawns.remove(coord)
-                        val nextBlocker = blocker.copy(covered = false)
-                        preservedBlockerUpdates[coord] = when (cell) {
-                            is CellContent.ColorPiece -> cell.copy(blocker = nextBlocker)
-                            is CellContent.SpecialPiece -> cell.copy(blocker = nextBlocker)
-                            else -> cell
-                        }
-                        blockerHits++
+                }
+                if (nextCovered) {
+                    nextCovered = false
+                    preserveTile = true
+                    blockerHits++
+                    blockerBonusPoints += 2.0 * colMult * mushroomMult
+                }
+                if (nextLocked && inDirectOrBlastClear) {
+                    nextLocked = false
+                    preserveTile = true
+                    blockerHits++
+                    blockerBonusPoints += 2.0 * colMult * mushroomMult
+                }
+                val curCnt = nextCounter
+                if (curCnt != null && curCnt > 0) {
+                    val decremented = (curCnt - 1).takeIf { it > 0 }
+                    nextCounter = decremented
+                    blockerHits++
+                    if (decremented != null) {
+                        preserveTile = true
                         blockerBonusPoints += 2.0 * colMult * mushroomMult
+                    } else {
+                        if (!inDirectOrBlastClear) preserveTile = true
+                        blockerBonusPoints += 3.0 * colMult * mushroomMult
                     }
-                    blocker.locked && inDirectOrBlastClear -> {
-                        allToClear.remove(coord)
-                        spawns.remove(coord)
-                        val nextBlocker = blocker.copy(locked = false)
-                        preservedBlockerUpdates[coord] = when (cell) {
-                            is CellContent.ColorPiece -> cell.copy(blocker = nextBlocker)
-                            is CellContent.SpecialPiece -> cell.copy(blocker = nextBlocker)
-                            else -> cell
-                        }
-                        blockerHits++
-                        blockerBonusPoints += 2.0 * colMult * mushroomMult
-                    }
-                    blocker.counter != null && blocker.counter > 0 -> {
-                        val nextVal = (blocker.counter - 1).takeIf { it > 0 }
-                        blockerHits++
-                        if (nextVal != null) {
-                            allToClear.remove(coord)
-                            spawns.remove(coord)
-                            val nextBlocker = blocker.copy(counter = nextVal)
-                            preservedBlockerUpdates[coord] = when (cell) {
-                                is CellContent.ColorPiece -> cell.copy(blocker = nextBlocker)
-                                is CellContent.SpecialPiece -> cell.copy(blocker = nextBlocker)
-                                else -> cell
-                            }
-                            blockerBonusPoints += 2.0 * colMult * mushroomMult
-                        } else if (!inDirectOrBlastClear) {
-                            val nextBlocker = blocker.copy(counter = null)
-                            preservedBlockerUpdates[coord] = when (cell) {
-                                is CellContent.ColorPiece -> cell.copy(blocker = nextBlocker)
-                                is CellContent.SpecialPiece -> cell.copy(blocker = nextBlocker)
-                                else -> cell
-                            }
-                            blockerBonusPoints += 3.0 * colMult * mushroomMult
-                        } else {
-                            blockerBonusPoints += 3.0 * colMult * mushroomMult
-                        }
+                }
+
+                if (preserveTile) {
+                    allToClear.remove(coord)
+                    spawns.remove(coord)
+                    val nextBlocker = blocker.copy(
+                        frozen = nextFrozen,
+                        covered = nextCovered,
+                        locked = nextLocked,
+                        counter = nextCounter
+                    )
+                    preservedBlockerUpdates[coord] = when (cell) {
+                        is CellContent.ColorPiece -> cell.copy(blocker = nextBlocker)
+                        is CellContent.SpecialPiece -> cell.copy(blocker = nextBlocker)
+                        else -> cell
                     }
                 }
             }
@@ -580,8 +602,8 @@ object CascadeSimulator {
                         comboActive && lightningCount >= 2 -> minOf(26, validBoardTiles)
                         comboActive && hasCrosshair -> minOf(nonEmptyCleared + 20, validBoardTiles)
                         comboActive && hasArrow -> minOf(nonEmptyCleared + 18, validBoardTiles)
+                        comboActive && hasFirework -> minOf(nonEmptyCleared + 28, validBoardTiles)
                         comboActive && hasBomb -> minOf(nonEmptyCleared + 16, validBoardTiles)
-                        comboActive && hasFirework -> minOf(nonEmptyCleared + 15, validBoardTiles)
                         otherSpecials > 0 -> minOf(nonEmptyCleared + 10 * lightningCount, validBoardTiles)
                         else -> minOf(13 * lightningCount, validBoardTiles)
                     }
@@ -632,7 +654,7 @@ object CascadeSimulator {
 
             chargeUpper += if (firstWave) maxOf(waveBlue, directBlueThisWave) else waveBlue
             opponentRed += if (firstWave) maxOf(waveRed, directRedThisWave) else waveRed
-            totalPoints += wavePoints.toInt()
+            totalPointsAcc += wavePoints
             totalDestroyed += nonEmptyCleared
 
             // Track Chest positions before gravity for Plunder Pirates drop-to-edge bonus
@@ -655,7 +677,7 @@ object CascadeSimulator {
             }
             val trackSpawnCoords = autoExplodeNewSpecials && spawns.isNotEmpty() && waves < cascadeLimit
             val postGravitySpawnCoords = if (trackSpawnCoords) mutableSetOf<CellCoord>() else null
-            curBoard = applyGravityAndRefill(
+            val gravityOutcome = applyGravityAndRefill(
                 board = curBoard.copy(cells = clearedCells),
                 antiGravity = strategy.antiGravity,
                 refillRng = refillRng,
@@ -663,8 +685,15 @@ object CascadeSimulator {
                 wave = waves,
                 crnRefillProvider = crnRefillProvider,
                 trackedCoords = if (trackSpawnCoords) spawns.keys else emptySet(),
-                outTrackedCoords = postGravitySpawnCoords
+                outTrackedCoords = postGravitySpawnCoords,
+                bombsOnRefill = bombsOnRefillActive,
+                boardSignature = curBoard.signature()
             )
+            curBoard = gravityOutcome.first
+            bombsOnRefillCount += gravityOutcome.second
+            if (bombsOnRefillActive && gravityOutcome.third > 0 && hasDeterministicMode) {
+                estimated = true
+            }
 
             // Plunder Pirates: Chest reaching bottom/top edge grants +5 PvP / +3 Solo-Party-Showdown-Rumble charge
             val chestVal = strategy.blunderOrChestChargeValue
@@ -697,6 +726,7 @@ object CascadeSimulator {
         }
 
         // Enforce official Score Rally cap: points beyond next checkpoint are wasted!
+        val totalPoints = kotlin.math.round(totalPointsAcc).toInt()
         val cappedPoints = if (strategy.capsScoreAtCheckpoint) {
             val gap = params.nextCheckpointGap()
             if (gap != null) minOf(totalPoints, gap) else totalPoints
@@ -734,7 +764,9 @@ object CascadeSimulator {
             clearedGreenCount = greenCleared,
             clearedYellowCount = yellowCleared,
             includesBonusColorEnergy = includesBonusColorEnergy,
-            clearedBlockersCount = blockerHits
+            clearedBlockersCount = blockerHits,
+            bombsOnRefillSpawned = bombsOnRefillCount,
+            colorSpawnSpecialsCreated = colorSpawnSpecialsCount
         )
     }
 
@@ -760,12 +792,17 @@ object CascadeSimulator {
         return if (count > 0) sum / count else 1.0
     }
 
-    private fun validTargetCoords(board: BoardState): List<CellCoord> = buildList {
+    private fun validTargetCoords(
+        board: BoardState,
+        exclude: Set<CellCoord> = emptySet()
+    ): List<CellCoord> = buildList {
         for (r in 0 until board.rows) {
             for (c in 0 until board.cols) {
+                val coord = CellCoord(r, c)
+                if (coord in exclude) continue
                 val cell = board.cellAt(r, c)
                 if (cell is CellContent.ColorPiece || cell is CellContent.SpecialPiece) {
-                    add(CellCoord(r, c))
+                    add(coord)
                 }
             }
         }
@@ -796,7 +833,7 @@ object CascadeSimulator {
             }
             SpecialType.LIGHTNING -> {
                 if (rng != null) {
-                    val candidates = validTargetCoords(board).shuffled(rng)
+                    val candidates = validTargetCoords(board, exclude = setOf(coord)).shuffled(rng)
                     out.addAll(candidates.take(minOf(13, candidates.size)))
                 }
             }
@@ -847,9 +884,10 @@ object CascadeSimulator {
         colorCrystalsActive: Boolean = false
     ) {
         val center = pair.b
+        val comboOriginSet = setOf(pair.a, pair.b)
         if (isDoubleLightning) {
             if (rng != null) {
-                val valid = validTargetCoords(board).shuffled(rng)
+                val valid = validTargetCoords(board, exclude = comboOriginSet).shuffled(rng)
                 outToClear.addAll(valid.take(minOf(26, valid.size)))
             }
             return
@@ -884,7 +922,7 @@ object CascadeSimulator {
         if (hasLightning && (other == SpecialType.ARROW_H || other == SpecialType.ARROW_V)) {
             outToClear.addAll(expandSingleSpecial(board, center, SpecialType.CROSSHAIR, bombRadius, rng, colorCrystalsActive))
             if (rng != null) {
-                val targets = validTargetCoords(board).shuffled(rng).take(4)
+                val targets = validTargetCoords(board, exclude = outToClear).shuffled(rng).take(4)
                 for (t in targets) {
                     val arrowType = if (rng.nextBoolean()) SpecialType.ARROW_H else SpecialType.ARROW_V
                     outToClear.addAll(expandSingleSpecial(board, t, arrowType, bombRadius, rng, colorCrystalsActive))
@@ -895,7 +933,7 @@ object CascadeSimulator {
         if (hasLightning && other == SpecialType.BOMB) {
             outToClear.addAll(expandSingleSpecial(board, center, SpecialType.BOMB, bombRadius, rng, colorCrystalsActive))
             if (rng != null) {
-                val targets = validTargetCoords(board).shuffled(rng).take(3)
+                val targets = validTargetCoords(board, exclude = outToClear).shuffled(rng).take(3)
                 for (t in targets) {
                     outToClear.addAll(expandSingleSpecial(board, t, SpecialType.BOMB, bombRadius, rng, colorCrystalsActive))
                 }
@@ -913,7 +951,7 @@ object CascadeSimulator {
         }
         val hasCrystal = spA == SpecialType.CRYSTAL || spB == SpecialType.CRYSTAL
         if (hasCrystal && colorCrystalsActive) {
-            val other = if (spA == SpecialType.CRYSTAL) spB else spA
+            val otherCrystal = if (spA == SpecialType.CRYSTAL) spB else spA
             // On swappedBoard, original spA moved to pair.b and original spB moved to pair.a
             val crystalColor = if (spB == SpecialType.CRYSTAL) {
                 board.colorOf(pair.b) ?: board.colorOf(pair.a)
@@ -921,26 +959,39 @@ object CascadeSimulator {
                 board.colorOf(pair.a) ?: board.colorOf(pair.b)
             }
             if (crystalColor != null) {
+                val matchingCoords = mutableListOf<CellCoord>()
                 for (r in 0 until board.rows) {
                     for (c in 0 until board.cols) {
                         val tc = CellCoord(r, c)
                         if (board.colorOf(tc) == crystalColor) {
                             outToClear += tc
-                            if (other != SpecialType.CRYSTAL) {
-                                outToClear.addAll(expandSingleSpecial(board, tc, other, bombRadius, rng, colorCrystalsActive))
-                            }
+                            matchingCoords += tc
                         }
+                    }
+                }
+                if (otherCrystal == SpecialType.LIGHTNING) {
+                    if (rng != null && matchingCoords.isNotEmpty()) {
+                        val maxLightningStrikes = minOf(18, matchingCoords.size * 3)
+                        val candidates = validTargetCoords(board, exclude = outToClear).shuffled(rng)
+                        outToClear.addAll(candidates.take(minOf(maxLightningStrikes, candidates.size)))
+                    }
+                } else if (otherCrystal != SpecialType.CRYSTAL) {
+                    for (tc in matchingCoords) {
+                        outToClear.addAll(expandSingleSpecial(board, tc, otherCrystal, bombRadius, rng, colorCrystalsActive))
                     }
                 }
             }
             return
         }
-        val hasCrosshair = spA == SpecialType.CROSSHAIR || spB == SpecialType.CROSSHAIR
+        val hasCrosshair = spA == SpecialType.CROSSHAIR || spB == SpecialType.CROSSHAIR ||
+            spA == SpecialType.ZAPPER || spB == SpecialType.ZAPPER
         val hasFirework = spA == SpecialType.FIREWORK || spB == SpecialType.FIREWORK
-        val otherCross = if (spA == SpecialType.CROSSHAIR) spB else spA
+        val otherCross = if (spA == SpecialType.CROSSHAIR || spA == SpecialType.ZAPPER) spB else spA
         val otherFw = if (spA == SpecialType.FIREWORK) spB else spA
         if (hasCrosshair && spA != SpecialType.CRYSTAL && spB != SpecialType.CRYSTAL && spA != SpecialType.LIGHTNING && spB != SpecialType.LIGHTNING && !hasFirework) {
-            if (otherCross == SpecialType.BOMB || otherCross == SpecialType.CROSSHAIR || otherCross == SpecialType.ARROW_H || otherCross == SpecialType.ARROW_V) {
+            if (otherCross == SpecialType.BOMB || otherCross == SpecialType.CROSSHAIR || otherCross == SpecialType.ZAPPER ||
+                otherCross == SpecialType.ARROW_H || otherCross == SpecialType.ARROW_V
+            ) {
                 for (dr in -1..1) {
                     val rr = center.row + dr
                     if (rr in 0 until board.rows) for (c in 0 until board.cols) outToClear += CellCoord(rr, c)
@@ -955,10 +1006,10 @@ object CascadeSimulator {
                 return
             }
         }
-        if (hasLightning && other == SpecialType.CROSSHAIR) {
+        if (hasLightning && (other == SpecialType.CROSSHAIR || other == SpecialType.ZAPPER)) {
             outToClear.addAll(expandSingleSpecial(board, center, SpecialType.CROSSHAIR, bombRadius, rng, colorCrystalsActive))
             if (rng != null) {
-                val targets = validTargetCoords(board).shuffled(rng).take(3)
+                val targets = validTargetCoords(board, exclude = outToClear).shuffled(rng).take(3)
                 for (t in targets) {
                     outToClear.addAll(expandSingleSpecial(board, t, SpecialType.CROSSHAIR, bombRadius, rng, colorCrystalsActive))
                 }
@@ -969,14 +1020,14 @@ object CascadeSimulator {
             if (spA == SpecialType.FIREWORK && spB == SpecialType.FIREWORK) {
                 outToClear.addAll(expandSingleSpecial(board, center, SpecialType.BOMB, 1, rng, colorCrystalsActive))
                 if (rng != null) {
-                    val targets = validTargetCoords(board).shuffled(rng).take(3)
+                    val targets = validTargetCoords(board, exclude = outToClear).shuffled(rng).take(3)
                     outToClear.addAll(targets)
                 }
                 return
             }
             if (otherFw == SpecialType.LIGHTNING) {
                 if (rng != null) {
-                    val targets = validTargetCoords(board).shuffled(rng).take(4)
+                    val targets = validTargetCoords(board, exclude = outToClear).shuffled(rng).take(4)
                     for (t in targets) {
                         outToClear.addAll(expandSingleSpecial(board, t, SpecialType.BOMB, 1, rng, colorCrystalsActive))
                     }
@@ -986,7 +1037,7 @@ object CascadeSimulator {
             // FIREWORK + ARROW/BOMB/CROSSHAIR: primary blast + 2 random tile strikes
             outToClear.addAll(expandSingleSpecial(board, center, otherFw, bombRadius, rng, colorCrystalsActive))
             if (rng != null) {
-                val targets = validTargetCoords(board).shuffled(rng).take(2)
+                val targets = validTargetCoords(board, exclude = outToClear).shuffled(rng).take(2)
                 for (t in targets) {
                     outToClear += t
                 }
@@ -1011,10 +1062,14 @@ object CascadeSimulator {
         wave: Int,
         crnRefillProvider: ((wave: Int, col: Int, slotFromEdge: Int, palette: List<PieceColor>, weights: Map<PieceColor, Double>?) -> PieceColor)?,
         trackedCoords: Set<CellCoord> = emptySet(),
-        outTrackedCoords: MutableSet<CellCoord>? = null
-    ): BoardState {
+        outTrackedCoords: MutableSet<CellCoord>? = null,
+        bombsOnRefill: Boolean = false,
+        boardSignature: Long = 0L
+    ): Triple<BoardState, Int, Int> {
         val out = MutableList<CellContent>(board.rows * board.cols) { CellContent.Empty }
         val palette = board.activePalette.ifEmpty { PieceColor.PALETTE_6 }
+        var bombsSpawned = 0
+        var totalRefillSlots = 0
         for (c in 0 until board.cols) {
             var hasImmovable = false
             for (r in 0 until board.rows) {
@@ -1041,7 +1096,10 @@ object CascadeSimulator {
                     }
                     var slot = 0
                     while (writeR >= 0) {
-                        out[board.indexOf(writeR, c)] = refillCell(palette, refillRng, refillWeights, wave, c, slot, crnRefillProvider)
+                        totalRefillSlots++
+                        val spawned = refillCell(palette, refillRng, refillWeights, wave, c, slot, crnRefillProvider, bombsOnRefill, boardSignature)
+                        if (spawned is CellContent.SpecialPiece && spawned.type == SpecialType.BOMB) bombsSpawned++
+                        out[board.indexOf(writeR, c)] = spawned
                         writeR--
                         slot++
                     }
@@ -1061,7 +1119,10 @@ object CascadeSimulator {
                     }
                     var slot = 0
                     while (writeR < board.rows) {
-                        out[board.indexOf(writeR, c)] = refillCell(palette, refillRng, refillWeights, wave, c, slot, crnRefillProvider)
+                        totalRefillSlots++
+                        val spawned = refillCell(palette, refillRng, refillWeights, wave, c, slot, crnRefillProvider, bombsOnRefill, boardSignature)
+                        if (spawned is CellContent.SpecialPiece && spawned.type == SpecialType.BOMB) bombsSpawned++
+                        out[board.indexOf(writeR, c)] = spawned
                         writeR++
                         slot++
                     }
@@ -1102,7 +1163,10 @@ object CascadeSimulator {
                         // Only the top segment connected to the refill edge receives falling refills
                         if (segTop == 0) {
                             while (writeR >= 0) {
-                                out[board.indexOf(writeR, c)] = refillCell(palette, refillRng, refillWeights, wave, c, slot, crnRefillProvider)
+                                totalRefillSlots++
+                                val spawned = refillCell(palette, refillRng, refillWeights, wave, c, slot, crnRefillProvider, bombsOnRefill, boardSignature)
+                                if (spawned is CellContent.SpecialPiece && spawned.type == SpecialType.BOMB) bombsSpawned++
+                                out[board.indexOf(writeR, c)] = spawned
                                 writeR--
                                 slot++
                             }
@@ -1142,7 +1206,10 @@ object CascadeSimulator {
                         // Only the bottom segment connected to the anti-gravity refill edge receives refills
                         if (segBottom == board.rows - 1) {
                             while (writeR < board.rows) {
-                                out[board.indexOf(writeR, c)] = refillCell(palette, refillRng, refillWeights, wave, c, slot, crnRefillProvider)
+                                totalRefillSlots++
+                                val spawned = refillCell(palette, refillRng, refillWeights, wave, c, slot, crnRefillProvider, bombsOnRefill, boardSignature)
+                                if (spawned is CellContent.SpecialPiece && spawned.type == SpecialType.BOMB) bombsSpawned++
+                                out[board.indexOf(writeR, c)] = spawned
                                 writeR++
                                 slot++
                             }
@@ -1152,7 +1219,33 @@ object CascadeSimulator {
                 }
             }
         }
-        return board.copy(cells = out)
+        return Triple(board.copy(cells = out), bombsSpawned, totalRefillSlots)
+    }
+
+    private fun shouldSpawnBombOnRefill(
+        bombsOnRefill: Boolean,
+        rng: Random?,
+        wave: Int,
+        col: Int,
+        slot: Int,
+        boardSignature: Long,
+        hasCrn: Boolean
+    ): Boolean {
+        if (!bombsOnRefill) return false
+        if (rng != null) {
+            return rng.nextDouble() < 0.08
+        }
+        if (hasCrn) {
+            var z = boardSignature xor
+                (wave.toLong() * -0x61c8864680b583ebL) xor
+                (col.toLong() * -0x40a7b892e31b1a47L) xor
+                (slot.toLong() * -0x6b2fb644ecceee15L)
+            z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
+            z = z xor (z ushr 27)
+            val u = ((z ushr 11) and 0x1FFFFFFFFFFFFFL).toDouble() / (1L shl 53).toDouble()
+            return u < 0.08
+        }
+        return false
     }
 
     private fun refillCell(
@@ -1162,21 +1255,36 @@ object CascadeSimulator {
         wave: Int,
         col: Int,
         slot: Int,
-        crnRefillProvider: ((wave: Int, col: Int, slotFromEdge: Int, palette: List<PieceColor>, weights: Map<PieceColor, Double>?) -> PieceColor)?
+        crnRefillProvider: ((wave: Int, col: Int, slotFromEdge: Int, palette: List<PieceColor>, weights: Map<PieceColor, Double>?) -> PieceColor)?,
+        bombsOnRefill: Boolean = false,
+        boardSignature: Long = 0L
     ): CellContent {
         if (crnRefillProvider != null) {
-            return CellContent.ColorPiece(crnRefillProvider(wave, col, slot, palette, weights))
+            val c = crnRefillProvider(wave, col, slot, palette, weights)
+            if (shouldSpawnBombOnRefill(bombsOnRefill, rng, wave, col, slot, boardSignature, hasCrn = true)) {
+                return CellContent.SpecialPiece(SpecialType.BOMB, baseColor = c)
+            }
+            return CellContent.ColorPiece(c)
         }
         if (rng == null) return CellContent.Unknown
-        if (weights.isNullOrEmpty()) {
-            return CellContent.ColorPiece(palette[rng.nextInt(palette.size)])
+        val chosenColor = if (weights.isNullOrEmpty()) {
+            palette[rng.nextInt(palette.size)]
+        } else {
+            val total = palette.sumOf { (weights[it] ?: 1.0).coerceAtLeast(0.05) }
+            var pick = rng.nextDouble() * total
+            var pickedColor = palette.last()
+            for (color in palette) {
+                pick -= (weights[color] ?: 1.0).coerceAtLeast(0.05)
+                if (pick <= 0.0) {
+                    pickedColor = color
+                    break
+                }
+            }
+            pickedColor
         }
-        val total = palette.sumOf { (weights[it] ?: 1.0).coerceAtLeast(0.05) }
-        var pick = rng.nextDouble() * total
-        for (color in palette) {
-            pick -= (weights[color] ?: 1.0).coerceAtLeast(0.05)
-            if (pick <= 0.0) return CellContent.ColorPiece(color)
+        if (shouldSpawnBombOnRefill(bombsOnRefill, rng, wave, col, slot, boardSignature, hasCrn = false)) {
+            return CellContent.SpecialPiece(SpecialType.BOMB, baseColor = chosenColor)
         }
-        return CellContent.ColorPiece(palette.last())
+        return CellContent.ColorPiece(chosenColor)
     }
 }

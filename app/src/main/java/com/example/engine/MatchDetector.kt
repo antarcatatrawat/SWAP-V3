@@ -214,8 +214,8 @@ object MatchDetector {
 
                 val spawnSpecial = when {
                     maxLine >= 5 -> SpecialType.LIGHTNING
-                    hasH && hasV && component.size >= 5 -> SpecialType.BOMB
                     hasSquare && (hasH || hasV) -> SpecialType.CROSSHAIR
+                    hasH && hasV && component.size >= 5 -> SpecialType.BOMB
                     maxLine == 4 -> if (maxH > maxV) SpecialType.ARROW_H else SpecialType.ARROW_V
                     hasSquare -> SpecialType.CROSSHAIR
                     else -> null
@@ -402,7 +402,8 @@ object MatchDetector {
         b: CellCoord,
         squareMatchEnabled: Boolean = false,
         extraMoveMinMatch: Int = 4,
-        merge2Enabled: Boolean = false
+        merge2Enabled: Boolean = false,
+        colorCrystalsActive: Boolean = false
     ): SwapShape? {
         if (!board.inBounds(a.row, a.col) || !board.inBounds(b.row, b.col)) return null
         val pair = SwapPair(a, b)
@@ -426,7 +427,7 @@ object MatchDetector {
                 isMerge2 = false,
                 expectedSpecial = null,
                 grantsExtraMove = false,
-                priorityScore = comboPriorityScore(spA, spB),
+                priorityScore = comboPriorityScore(spA, spB, colorCrystalsActive),
                 primaryAnchor = a
             )
         }
@@ -519,7 +520,9 @@ object MatchDetector {
         squareMatchEnabled: Boolean = false,
         extraMoveMinMatch: Int = 4,
         merge2Enabled: Boolean = false,
-        maxCheck: Int = Int.MAX_VALUE
+        maxCheck: Int = Int.MAX_VALUE,
+        colorCrystalsActive: Boolean = false,
+        antiGravity: Boolean = false
     ): List<SwapShape> {
         val shapes = ArrayList<SwapShape>(24)
         for (r in 0 until board.rows) {
@@ -528,12 +531,12 @@ object MatchDetector {
                 if (!board.isMovable(a)) continue
                 val right = CellCoord(r, c + 1)
                 if (right.col < board.cols) {
-                    analyzeSwapLocal(board, a, right, squareMatchEnabled, extraMoveMinMatch, merge2Enabled)
+                    analyzeSwapLocal(board, a, right, squareMatchEnabled, extraMoveMinMatch, merge2Enabled, colorCrystalsActive)
                         ?.let { shapes.add(it) }
                 }
                 val down = CellCoord(r + 1, c)
                 if (down.row < board.rows) {
-                    analyzeSwapLocal(board, a, down, squareMatchEnabled, extraMoveMinMatch, merge2Enabled)
+                    analyzeSwapLocal(board, a, down, squareMatchEnabled, extraMoveMinMatch, merge2Enabled, colorCrystalsActive)
                         ?.let { shapes.add(it) }
                 }
             }
@@ -541,11 +544,53 @@ object MatchDetector {
         val midR = board.rows / 2
         shapes.sortWith(
             compareByDescending<SwapShape> { it.priorityScore }
+                .thenBy { shape ->
+                    if (shape.grantsExtraMove) {
+                        if (antiGravity) -shape.pair.a.row else shape.pair.a.row
+                    } else {
+                        if (antiGravity) shape.pair.a.row else -shape.pair.a.row
+                    }
+                }
                 .thenBy { kotlin.math.abs(it.pair.a.row - midR) }
-                .thenBy { it.pair.a.row }
                 .thenBy { it.pair.a.col }
         )
         return if (maxCheck < shapes.size) shapes.subList(0, maxCheck.coerceAtLeast(0)).toList() else shapes
+    }
+
+    private fun countHorizontalAt(
+        board: BoardState,
+        r: Int,
+        c: Int,
+        target: PieceColor,
+        a: CellCoord,
+        b: CellCoord,
+        colA: PieceColor?,
+        colB: PieceColor?
+    ): Int {
+        var h = 1
+        var cc = c - 1
+        while (cc >= 0 && colorAfterSwap(board, r, cc, a, b, colA, colB) == target) { h++; cc-- }
+        cc = c + 1
+        while (cc < board.cols && colorAfterSwap(board, r, cc, a, b, colA, colB) == target) { h++; cc++ }
+        return h
+    }
+
+    private fun countVerticalAt(
+        board: BoardState,
+        r: Int,
+        c: Int,
+        target: PieceColor,
+        a: CellCoord,
+        b: CellCoord,
+        colA: PieceColor?,
+        colB: PieceColor?
+    ): Int {
+        var v = 1
+        var rr = r - 1
+        while (rr >= 0 && colorAfterSwap(board, rr, c, a, b, colA, colB) == target) { v++; rr-- }
+        rr = r + 1
+        while (rr < board.rows && colorAfterSwap(board, rr, c, a, b, colA, colB) == target) { v++; rr++ }
+        return v
     }
 
     private fun evalEndpointAfterSwap(
@@ -562,37 +607,70 @@ object MatchDetector {
     ): LocalEndpointEval? {
         val r = center.row
         val c = center.col
-        var h = 1
-        var cc = c - 1
-        while (cc >= 0 && colorAfterSwap(board, r, cc, a, b, colA, colB) == target) { h++; cc-- }
-        cc = c + 1
-        while (cc < board.cols && colorAfterSwap(board, r, cc, a, b, colA, colB) == target) { h++; cc++ }
+        var cLeft = c
+        while (cLeft - 1 >= 0 && colorAfterSwap(board, r, cLeft - 1, a, b, colA, colB) == target) { cLeft-- }
+        var cRight = c
+        while (cRight + 1 < board.cols && colorAfterSwap(board, r, cRight + 1, a, b, colA, colB) == target) { cRight++ }
+        val h = cRight - cLeft + 1
 
-        var v = 1
-        var rr = r - 1
-        while (rr >= 0 && colorAfterSwap(board, rr, c, a, b, colA, colB) == target) { v++; rr-- }
-        rr = r + 1
-        while (rr < board.rows && colorAfterSwap(board, rr, c, a, b, colA, colB) == target) { v++; rr++ }
+        var rTop = r
+        while (rTop - 1 >= 0 && colorAfterSwap(board, rTop - 1, c, a, b, colA, colB) == target) { rTop-- }
+        var rBot = r
+        while (rBot + 1 < board.rows && colorAfterSwap(board, rBot + 1, c, a, b, colA, colB) == target) { rBot++ }
+        val v = rBot - rTop + 1
 
-        val maxLine = maxOf(h, v)
-        val isTL = h >= 3 && v >= 3
-        val hasSq = squareMatchEnabled && hasLocalSquare(board, r, c, target, a, b, colA, colB)
+        var maxH = h
+        var maxV = v
+        var hasPerpIntersect = h >= 3 && v >= 3
+        var hasSq = squareMatchEnabled && hasLocalSquare(board, r, c, target, a, b, colA, colB)
+
+        if (h >= 3) {
+            for (cc in cLeft..cRight) {
+                if (cc != c) {
+                    val pv = countVerticalAt(board, r, cc, target, a, b, colA, colB)
+                    if (pv >= 3) {
+                        hasPerpIntersect = true
+                        if (pv > maxV) maxV = pv
+                    }
+                    if (squareMatchEnabled && !hasSq && hasLocalSquare(board, r, cc, target, a, b, colA, colB)) {
+                        hasSq = true
+                    }
+                }
+            }
+        }
+        if (v >= 3) {
+            for (rr in rTop..rBot) {
+                if (rr != r) {
+                    val ph = countHorizontalAt(board, rr, c, target, a, b, colA, colB)
+                    if (ph >= 3) {
+                        hasPerpIntersect = true
+                        if (ph > maxH) maxH = ph
+                    }
+                    if (squareMatchEnabled && !hasSq && hasLocalSquare(board, rr, c, target, a, b, colA, colB)) {
+                        hasSq = true
+                    }
+                }
+            }
+        }
+
+        val maxLine = maxOf(maxH, maxV)
+        val isTL = hasPerpIntersect
         val isMerge2Only = merge2Enabled && maxLine == 2 && !hasSq
         if (maxLine < 3 && !hasSq && !isMerge2Only) return null
 
         val special = when {
             maxLine >= 5 -> SpecialType.LIGHTNING
-            isTL -> SpecialType.BOMB
             hasSq -> SpecialType.CROSSHAIR
-            maxLine == 4 -> if (h > v) SpecialType.ARROW_H else SpecialType.ARROW_V
+            isTL -> SpecialType.BOMB
+            maxLine == 4 -> if (maxH > maxV) SpecialType.ARROW_H else SpecialType.ARROW_V
             else -> null
         }
         val grantsExtra = maxLine >= minExtra || isTL || hasSq || isMerge2Only
 
         var score = maxLine + (if (isTL) 4 else 0)
         if (maxLine >= 5) score += 36
-        else if (isTL) score += 26
         else if (hasSq) score += 28
+        else if (isTL) score += 26
         else if (maxLine == 4) score += 16
         if (grantsExtra) score += 20
         // Slight boost when the swap directly involves a special piece's base color (triggers existing special!)
@@ -600,8 +678,8 @@ object MatchDetector {
         if (original is CellContent.SpecialPiece) score += 6
 
         return LocalEndpointEval(
-            hLen = h,
-            vLen = v,
+            hLen = maxH,
+            vLen = maxV,
             maxLine = maxLine,
             isTL = isTL,
             hasSquare = hasSq,
@@ -650,19 +728,24 @@ object MatchDetector {
         return if (rank(a) >= rank(b)) a else b
     }
 
-    private fun comboPriorityScore(a: SpecialType, b: SpecialType): Int {
+    private fun comboPriorityScore(
+        a: SpecialType,
+        b: SpecialType,
+        colorCrystalsActive: Boolean = false
+    ): Int {
         val hasCrystal = a == SpecialType.CRYSTAL || b == SpecialType.CRYSTAL
         val hasLt = a == SpecialType.LIGHTNING || b == SpecialType.LIGHTNING
         val hasBomb = a == SpecialType.BOMB || b == SpecialType.BOMB
         return when {
             a == SpecialType.CRYSTAL && b == SpecialType.CRYSTAL -> 165
             a == SpecialType.LIGHTNING && b == SpecialType.LIGHTNING -> 160
-            hasCrystal && (hasLt || hasBomb) -> 150
+            colorCrystalsActive && hasCrystal && (hasLt || hasBomb) -> 150
             hasLt && hasBomb -> 145
-            hasCrystal -> 138
+            colorCrystalsActive && hasCrystal -> 138
             hasLt -> 135
             a == SpecialType.BOMB && b == SpecialType.BOMB -> 125
             hasBomb -> 118
+            hasCrystal -> 100
             else -> 105
         }
     }

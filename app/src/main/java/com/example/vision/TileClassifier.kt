@@ -5,10 +5,12 @@ import com.example.model.PieceColor
 import com.example.model.SpecialType
 import kotlin.math.abs
 
+import kotlin.math.exp
+
 /**
  * Input bundle for pluggable on-device tile classification (specials & mode-gated blockers).
- * Designed so a future offline INT8 CNN (LiteRT/TFLite) can plug in behind [TileClassifier]
- * without modifying [BoardSampler] or [SpecialDetector] callers.
+ * Designed so an offline INT8 CNN (LiteRT/TFLite) plugs directly behind [TileClassifier]
+ * via [Int8TileClassifierPlugin] without modifying [BoardSampler] or [SpecialDetector] callers.
  */
 data class TileCropInput(
     val argbPixels: IntArray,
@@ -29,8 +31,30 @@ data class TileClassificationResult(
     val special: SpecialDetection,
     val blocker: BlockerState = BlockerState(),
     val blockerConfidence: Float = 0f,
-    val blockerUncertain: Boolean = false
+    val blockerUncertain: Boolean = false,
+    val specialUncertain: Boolean = false
 )
+
+/**
+ * Multi-head quantized output logits from an offline INT8 tile neural network:
+ * - [colorLogits]: 7 PieceColor logits
+ * - [specialLogits]: 16 logits (SpecialType.entries in order, followed by index 15 = NONE)
+ * - [blockerLogits]: 3 logits (frozen, locked, covered)
+ * - [counterDigitsLogits]: 10 logits (index 0 = none, indices 1..9 = countdown 1..9)
+ */
+data class TileNeuralLogits(
+    val colorLogits: FloatArray = FloatArray(0),
+    val specialLogits: FloatArray = FloatArray(0),
+    val blockerLogits: FloatArray = FloatArray(0),
+    val counterDigitsLogits: FloatArray = FloatArray(0),
+    val temperature: Float = 1.0f
+)
+
+interface Int8TileModelBackend {
+    val modelName: String
+    fun isReady(): Boolean
+    fun infer(input: TileCropInput): TileNeuralLogits?
+}
 
 /**
  * Pluggable offline classifier interface for special pieces and blocker overlays.
@@ -38,6 +62,230 @@ data class TileClassificationResult(
 interface TileClassifier {
     val name: String
     fun classifyTile(input: TileCropInput): TileClassificationResult
+}
+
+/**
+ * Offline INT8 CNN wrapper applying temperature-scaled softmax / sigmoid to multi-head logits
+ * and seamlessly falling back to [fallback] when no neural backend is loaded.
+ */
+class Int8TileClassifierPlugin(
+    private val backend: Int8TileModelBackend,
+    private val fallback: TileClassifier = TemplateEdgeTileClassifier(),
+    private val specialConfidenceThreshold: Float = 0.68f,
+    private val blockerSigmoidThreshold: Float = 0.65f
+) : TileClassifier {
+    override val name: String get() = if (backend.isReady()) "int8:${backend.modelName}" else fallback.name
+
+    override fun classifyTile(input: TileCropInput): TileClassificationResult {
+        if (!backend.isReady()) return fallback.classifyTile(input)
+        val logits = backend.infer(input) ?: return fallback.classifyTile(input)
+        val temp = logits.temperature.coerceIn(0.2f, 4.0f)
+
+        val specialDet = if (logits.specialLogits.size >= SpecialType.entries.size + 1) {
+            val probs = softmaxTemp(logits.specialLogits, temp)
+            val noneIdx = SpecialType.entries.size
+            var bestIdx = noneIdx
+            var bestProb = probs[noneIdx]
+            for (i in 0 until SpecialType.entries.size) {
+                if (probs[i] > bestProb) {
+                    bestProb = probs[i]
+                    bestIdx = i
+                }
+            }
+            if (bestIdx < SpecialType.entries.size && bestProb >= specialConfidenceThreshold) {
+                SpecialDetection(SpecialType.entries[bestIdx], bestProb)
+            } else {
+                SpecialDetection(null, 0f)
+            }
+        } else {
+            fallback.classifyTile(input).special
+        }
+
+        val frozen = logits.blockerLogits.getOrNull(0)?.let { sigmoid(it / temp) >= blockerSigmoidThreshold } ?: false
+        val locked = logits.blockerLogits.getOrNull(1)?.let { sigmoid(it / temp) >= blockerSigmoidThreshold } ?: false
+        val covered = logits.blockerLogits.getOrNull(2)?.let { sigmoid(it / temp) >= blockerSigmoidThreshold } ?: false
+        val counter = if (logits.counterDigitsLogits.size >= 10) {
+            val cProbs = softmaxTemp(logits.counterDigitsLogits, temp)
+            var bestDigit = 0
+            var bestP = cProbs[0]
+            for (d in 1..9) {
+                if (cProbs[d] > bestP) {
+                    bestP = cProbs[d]
+                    bestDigit = d
+                }
+            }
+            if (bestDigit in 1..9 && bestP >= 0.62f) bestDigit else null
+        } else null
+
+        val blockerConf = if (logits.blockerLogits.isNotEmpty()) {
+            logits.blockerLogits.maxOf { sigmoid(it / temp) }
+        } else 0f
+
+        return TileClassificationResult(
+            special = specialDet,
+            blocker = BlockerState(frozen = frozen, locked = locked, covered = covered, counter = counter),
+            blockerConfidence = blockerConf,
+            blockerUncertain = blockerConf in 0.45f..blockerSigmoidThreshold
+        )
+    }
+
+    private fun softmaxTemp(logits: FloatArray, temp: Float): FloatArray {
+        val maxL = logits.maxOrNull() ?: 0f
+        val out = FloatArray(logits.size)
+        var sum = 0.0
+        for (i in logits.indices) {
+            val e = exp(((logits[i] - maxL) / temp).toDouble())
+            out[i] = e.toFloat()
+            sum += e
+        }
+        val inv = if (sum > 1e-9) (1.0 / sum).toFloat() else 0f
+        for (i in out.indices) out[i] *= inv
+        return out
+    }
+
+    private fun sigmoid(x: Float): Float = (1.0 / (1.0 + exp(-x.toDouble()))).toFloat()
+}
+
+/**
+ * Secondary structural shape verifier + Two-Model Cross-Check Ensemble.
+ * Cross-checks primary detections; when primary predicts a moderate-confidence special (<0.84)
+ * that disagrees with the secondary model, raises [TileClassificationResult.specialUncertain].
+ */
+class EnsembleTileClassifier(
+    private val primary: TileClassifier = TemplateEdgeTileClassifier(),
+    private val secondary: TileClassifier = StructuralShapeTileChecker()
+) : TileClassifier {
+    override val name: String = "${primary.name}+xcheck"
+
+    override fun classifyTile(input: TileCropInput): TileClassificationResult {
+        val pRes = primary.classifyTile(input)
+        if (pRes.special.type == null && pRes.blocker.isNone) return pRes
+        val sRes = secondary.classifyTile(input)
+
+        val pType = pRes.special.type
+        val sType = sRes.special.type
+        val disagree = pType != null && sType != null && pType != sType && pRes.special.confidence < 0.84f
+        val weaklyUnsupported = pType != null && sType == null && pRes.special.confidence < 0.75f
+        val uncertain = pRes.specialUncertain || disagree || weaklyUnsupported
+        val adjConf = when {
+            pType == null -> 0f
+            pType == sType -> maxOf(pRes.special.confidence, (pRes.special.confidence + sRes.special.confidence) * 0.52f).coerceIn(0f, 0.99f)
+            disagree -> (pRes.special.confidence * 0.84f).coerceIn(0f, 0.99f)
+            else -> pRes.special.confidence
+        }
+        val fusedBlocker = if (pRes.blocker.counter == null && sRes.blocker.counter != null && !pRes.blocker.isNone) {
+            pRes.blocker.copy(counter = sRes.blocker.counter)
+        } else {
+            pRes.blocker
+        }
+        return pRes.copy(
+            special = SpecialDetection(pType, adjConf),
+            blocker = fusedBlocker,
+            specialUncertain = uncertain
+        )
+    }
+}
+
+/**
+ * Pure-Kotlin 7-zone segment luminance checker verifying special silhouettes & blocker countdown digits (1..9).
+ */
+class StructuralShapeTileChecker : TileClassifier {
+    override val name: String = "structural-xcheck-v1"
+
+    override fun classifyTile(input: TileCropInput): TileClassificationResult {
+        val template = TemplateEdgeTileClassifier().classifyTile(input)
+        val digit = BlockerDigitMatcher.matchDigit(input)
+        val blockerWithCounter = if (digit != null && digit in 1..9 && (!template.blocker.isNone || template.blockerConfidence >= 0.45f)) {
+            template.blocker.copy(counter = digit)
+        } else template.blocker
+        return template.copy(blocker = blockerWithCounter)
+    }
+}
+
+/**
+ * Pure-Kotlin 7-segment bitmask matcher recognizing blocker countdown digits 1..9 inside a tile.
+ */
+object BlockerDigitMatcher {
+    // 7-segment bitmasks: bit 0=top, 1=topRight, 2=botRight, 3=bot, 4=botLeft, 5=topLeft, 6=mid
+    private val DIGIT_MASKS = intArrayOf(
+        0b0000000, // 0 unused
+        0b0000110, // 1: topR, botR
+        0b1011011, // 2: top, topR, mid, botL, bot
+        0b1001111, // 3: top, topR, mid, botR, bot
+        0b1100110, // 4: topL, mid, topR, botR
+        0b1101101, // 5: top, topL, mid, botR, bot
+        0b1111101, // 6: top, topL, mid, botL, botR, bot
+        0b0000111, // 7: top, topR, botR
+        0b1111111, // 8: all 7
+        0b1101111  // 9: top, topL, topR, mid, botR, bot
+    )
+
+    fun matchDigit(input: TileCropInput): Int? {
+        val w = input.imageWidth
+        val h = input.imageHeight
+        val cw = input.cellW
+        val ch = input.cellH
+        val pixels = input.argbPixels
+        if (w <= 0 || h <= 0 || cw < 14 || ch < 14 || pixels.size < w * h) return null
+
+        // Focus on center badge box (fraction 0.25..0.75 x, 0.22..0.78 y)
+        val x0 = (input.left + cw * 0.28f).toInt().coerceIn(0, w - 1)
+        val x1 = (input.left + cw * 0.72f).toInt().coerceIn(x0 + 3, w)
+        val y0 = (input.top + ch * 0.22f).toInt().coerceIn(0, h - 1)
+        val y1 = (input.top + ch * 0.78f).toInt().coerceIn(y0 + 5, h)
+
+        val segSums = FloatArray(7)
+        val segCounts = IntArray(7)
+        var minL = 1f
+        var maxL = 0f
+
+        for (y in y0 until y1) {
+            val ny = (y - y0).toFloat() / (y1 - y0).coerceAtLeast(1)
+            val rowOff = y * w
+            for (x in x0 until x1) {
+                val nx = (x - x0).toFloat() / (x1 - x0).coerceAtLeast(1)
+                val px = pixels[rowOff + x]
+                val r = ((px shr 16) and 0xFF) / 255f
+                val g = ((px shr 8) and 0xFF) / 255f
+                val b = (px and 0xFF) / 255f
+                val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                val sat = (maxOf(r, maxOf(g, b)) - minOf(r, minOf(g, b))) / maxOf(r, maxOf(g, b)).coerceAtLeast(1e-4f)
+                // Bright white/gold strokes inside badge
+                val stroke = if (sat < 0.35f) lum else lum * 0.7f
+                if (stroke < minL) minL = stroke
+                if (stroke > maxL) maxL = stroke
+
+                val seg = when {
+                    ny < 0.20f && nx in 0.18f..0.82f -> 0
+                    ny in 0.16f..0.48f && nx >= 0.68f -> 1
+                    ny in 0.52f..0.84f && nx >= 0.68f -> 2
+                    ny >= 0.80f && nx in 0.18f..0.82f -> 3
+                    ny in 0.52f..0.84f && nx <= 0.32f -> 4
+                    ny in 0.16f..0.48f && nx <= 0.32f -> 5
+                    ny in 0.42f..0.58f && nx in 0.18f..0.82f -> 6
+                    else -> -1
+                }
+                if (seg >= 0) {
+                    segSums[seg] += stroke
+                    segCounts[seg]++
+                }
+            }
+        }
+        val contrast = maxL - minL
+        if (contrast < 0.35f) return null
+        val midThresh = minL + contrast * 0.52f
+        var observedMask = 0
+        for (s in 0..6) {
+            if (segCounts[s] > 0 && (segSums[s] / segCounts[s]) >= midThresh) {
+                observedMask = observedMask or (1 shl s)
+            }
+        }
+        if (observedMask == 0) return null
+        for (d in 1..9) {
+            if (observedMask == DIGIT_MASKS[d]) return d
+        }
+        return null
+    }
 }
 
 /**
@@ -92,17 +340,22 @@ class TemplateEdgeTileClassifier : TileClassifier {
         var totalAxisHRight = 0
         var totalAxisVTop = 0
         var totalAxisVBottom = 0
-        var gradAbsX = 0f
-        var gradAbsY = 0f
-        var gradSamples = 0
+        var hGradCrossY = 0f
+        var hGradAlongX = 0f
+        var hGradSamples = 0
+        var vGradCrossX = 0f
+        var vGradAlongY = 0f
+        var vGradSamples = 0
         var excludedSamples = 0
         var totalSamples = 0
 
         // Mode-gated / conservative blocker stats
         var iceBorderCount = 0
         var iceBorderTotal = 0
-        var darkCrossBarCount = 0
-        var darkCrossBarTotal = 0
+        var darkCrossHCount = 0
+        var darkCrossHTotal = 0
+        var darkCrossVCount = 0
+        var darkCrossVTotal = 0
         var coreLumaSum = 0f
         var coreLumaSqSum = 0f
         var coreSatSum = 0f
@@ -137,7 +390,7 @@ class TemplateEdgeTileClassifier : TileClassifier {
                     else -> 60f * ((r - g) / delta + 4f)
                 }
 
-                // Lightweight edge-orientation gradient (Sobel-lite) inside inner tile box
+                // Lightweight edge-orientation gradient (Sobel-lite) separated per axis inside inner tile box
                 if (x + step < xEnd && y + step < yEnd && abs(dx) < 0.82f && abs(dy) < 0.82f) {
                     val rightPx = pixels[rowOff + x + step]
                     val downPx = pixels[(y + step) * w + x]
@@ -145,13 +398,13 @@ class TemplateEdgeTileClassifier : TileClassifier {
                     val gx = abs(luma(rightPx) - l0)
                     val gy = abs(luma(downPx) - l0)
                     if (abs(dy) < 0.28f && abs(dx) in 0.22f..0.82f) {
-                        gradAbsY += gy
-                        gradAbsX += gx
-                        gradSamples++
+                        hGradCrossY += gy
+                        hGradAlongX += gx
+                        hGradSamples++
                     } else if (abs(dx) < 0.28f && abs(dy) in 0.22f..0.82f) {
-                        gradAbsY += gy
-                        gradAbsX += gx
-                        gradSamples++
+                        vGradCrossX += gx
+                        vGradAlongY += gy
+                        vGradSamples++
                     }
                 }
 
@@ -173,20 +426,29 @@ class TemplateEdgeTileClassifier : TileClassifier {
                     if (v < 0.30f) darkRing++
                 }
 
-                // Frozen Feud ice border cue (mode-gated downstream)
+                // Frozen Feud ice border cue (mode-gated & baseColor-aware)
                 if (input.enableFrozenFeudDetection && rSq in 0.55f..0.95f) {
                     iceBorderTotal++
-                    val isIceCyan = hue in 175f..215f && s in 0.12f..0.44f && v >= 0.72f
-                    val isFrostRim = s <= 0.18f && v >= 0.86f
+                    val isIceCyan = when (input.baseColor) {
+                        PieceColor.WHITE -> hue in 175f..215f && s in 0.16f..0.52f && v >= 0.70f
+                        PieceColor.BLUE -> hue in 175f..215f && s in 0.12f..0.38f && v >= 0.84f
+                        else -> hue in 175f..215f && s in 0.12f..0.44f && v >= 0.72f
+                    }
+                    val isFrostRim = input.baseColor != PieceColor.WHITE && s <= 0.18f && v >= 0.86f
                     if (isIceCyan || isFrostRim) iceBorderCount++
                 }
 
-                // Dark metallic cross-bar / lock frame cue (for conservative `locked` detection)
-                val onCrossBand = (abs(dx) < 0.12f && abs(dy) in 0.18f..0.86f) ||
-                    (abs(dy) < 0.12f && abs(dx) in 0.18f..0.86f)
-                if (onCrossBand) {
-                    darkCrossBarTotal++
-                    if (v < 0.24f && s < 0.28f) darkCrossBarCount++
+                // Dark metallic cross-bar / lock frame cue (tracks H & V arms separately so single bar isn't locked)
+                val onVBar = abs(dx) < 0.12f && abs(dy) in 0.18f..0.86f
+                val onHBar = abs(dy) < 0.12f && abs(dx) in 0.18f..0.86f
+                val isDarkIron = v < 0.24f && s < 0.28f
+                if (onVBar) {
+                    darkCrossVTotal++
+                    if (isDarkIron) darkCrossVCount++
+                }
+                if (onHBar) {
+                    darkCrossHTotal++
+                    if (isDarkIron) darkCrossHCount++
                 }
 
                 // Split horizontal and vertical axes into bilateral halves to reject one-sided glare
@@ -271,13 +533,17 @@ class TemplateEdgeTileClassifier : TileClassifier {
             }
         }
 
-        // Conservative lock frame check: dark iron cross bands across tile with visible bright/colored core
-        if (!isFrozen && darkCrossBarTotal >= 10 && ringDarkRatio < 0.42f) {
+        // Conservative lock frame check: both dark iron cross arms across tile with bright/colored perimeter
+        val darkCrossBarTotal = darkCrossHTotal + darkCrossVTotal
+        val darkCrossBarCount = darkCrossHCount + darkCrossVCount
+        if (!isFrozen && darkCrossHTotal >= 4 && darkCrossVTotal >= 4 && darkCrossBarTotal >= 10 && ringDarkRatio < 0.42f) {
+            val hBarRatio = darkCrossHCount.toFloat() / darkCrossHTotal
+            val vBarRatio = darkCrossVCount.toFloat() / darkCrossVTotal
             val crossDarkRatio = darkCrossBarCount.toFloat() / darkCrossBarTotal
-            if (crossDarkRatio >= 0.72f) {
+            if (crossDarkRatio >= 0.74f && hBarRatio >= 0.55f && vBarRatio >= 0.55f) {
                 isLocked = true
-                blockerConf = maxOf(blockerConf, crossDarkRatio.coerceIn(0.72f, 0.95f))
-            } else if (crossDarkRatio in 0.50f..0.719f) {
+                blockerConf = maxOf(blockerConf, crossDarkRatio.coerceIn(0.74f, 0.95f))
+            } else if (crossDarkRatio in 0.50f..0.739f && minOf(hBarRatio, vBarRatio) >= 0.40f) {
                 blockerUncertain = true
                 blockerConf = maxOf(blockerConf, crossDarkRatio)
             }
@@ -294,11 +560,14 @@ class TemplateEdgeTileClassifier : TileClassifier {
             }
         }
 
+        val counterDigit = if (isFrozen || isLocked || isCovered || blockerUncertain) {
+            BlockerDigitMatcher.matchDigit(input)
+        } else null
         val blockerState = BlockerState(
             frozen = isFrozen,
             locked = isLocked,
             covered = isCovered,
-            counter = null
+            counter = counterDigit
         )
 
         val hasCoreAndRing = totalCore >= 6 && totalRing >= 8
@@ -313,14 +582,22 @@ class TemplateEdgeTileClassifier : TileClassifier {
             else -> 0.58f
         }
         val mushroomSideCheck = totalSideStem < 4 || sideStemRatio >= 0.25f
+        val effectiveCapMin = if (input.baseColor == PieceColor.WHITE) 0.45f else 0.40f
         val mushroomValid = input.detectMushrooms &&
             totalCap >= 12 &&
             totalStem >= 6 &&
-            capRatio >= 0.40f &&
+            capRatio >= effectiveCapMin &&
             stemRatio >= 0.34f &&
-            mushroomSideCheck &&
-            input.baseColor != PieceColor.WHITE &&
+            (input.baseColor == PieceColor.WHITE || mushroomSideCheck) &&
             !isFrozen
+
+        val hCrossEdgeMean = if (hGradSamples > 0) hGradCrossY / hGradSamples else 0f
+        val vCrossEdgeMean = if (vGradSamples > 0) vGradCrossX / vGradSamples else 0f
+        val whiteArrowHEdgeOk = input.baseColor != PieceColor.WHITE || (hGradSamples >= 4 && hCrossEdgeMean >= 0.08f)
+        val whiteArrowVEdgeOk = input.baseColor != PieceColor.WHITE || (vGradSamples >= 4 && vCrossEdgeMean >= 0.08f)
+        val whiteLightningContrastOk = input.baseColor != PieceColor.WHITE ||
+            ringDarkRatio >= 0.12f ||
+            ((hGradSamples >= 4 || vGradSamples >= 4) && (hCrossEdgeMean + vCrossEdgeMean) >= 0.14f)
 
         // Priority fix:
         // 1. MUSHROOM (when mode enables mushrooms)
@@ -335,7 +612,7 @@ class TemplateEdgeTileClassifier : TileClassifier {
                 hArrowRatio > 0.45f && vArrowRatio > 0.45f && hBilateral && vBilateral -> {
                 SpecialDetection(SpecialType.CROSSHAIR, 0.78f)
             }
-            totalCore >= 6 && hasAxes && coreBrightRatio > 0.72f &&
+            totalCore >= 6 && hasAxes && whiteLightningContrastOk && coreBrightRatio > 0.72f &&
                 hArrowRatio > 0.40f && vArrowRatio > 0.40f && hBilateral && vBilateral -> {
                 SpecialDetection(SpecialType.LIGHTNING, 0.79f)
             }
@@ -346,14 +623,14 @@ class TemplateEdgeTileClassifier : TileClassifier {
             hasCoreAndRing && input.baseColor == null && crystalRatio > 0.60f && ringDarkRatio > 0.25f -> {
                 SpecialDetection(SpecialType.CRYSTAL, 0.74f)
             }
-            hasAxes && input.baseColor != PieceColor.WHITE &&
+            hasAxes && whiteArrowHEdgeOk &&
                 hArrowRatio > arrowMinRatio && vArrowRatio < 0.20f && hBilateral -> {
-                val edgePenalty = if (gradSamples >= 6 && gradAbsX > gradAbsY * 1.4f) 0.12f else 0f
+                val edgePenalty = if (hGradSamples >= 4 && hGradAlongX > hGradCrossY * 1.4f) 0.12f else 0f
                 SpecialDetection(SpecialType.ARROW_H, (0.76f - edgePenalty).coerceAtLeast(0f))
             }
-            hasAxes && input.baseColor != PieceColor.WHITE &&
+            hasAxes && whiteArrowVEdgeOk &&
                 vArrowRatio > arrowMinRatio && hArrowRatio < 0.20f && vBilateral -> {
-                val edgePenalty = if (gradSamples >= 6 && gradAbsY > gradAbsX * 1.4f) 0.12f else 0f
+                val edgePenalty = if (vGradSamples >= 4 && vGradAlongY > vGradCrossX * 1.4f) 0.12f else 0f
                 SpecialDetection(SpecialType.ARROW_V, (0.76f - edgePenalty).coerceAtLeast(0f))
             }
             else -> SpecialDetection(null, 0f)

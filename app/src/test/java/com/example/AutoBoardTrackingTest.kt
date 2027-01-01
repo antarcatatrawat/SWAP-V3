@@ -292,4 +292,66 @@ class AutoBoardTrackingTest {
         }
         assertTrue("At least 47/49 tiles should be classified accurately, unknowns=$unknowns", unknowns <= 2)
     }
+
+    @Test
+    fun goldenMatchMastersSyntheticFrameDetectsRoiCyanPipsAndColors() {
+        val w = 360
+        val h = 760
+        val pixels = IntArray(w * h) { 0xFF151923.toInt() }
+        // Player/Opponent top HUD avatars
+        fillRect(pixels, w, h, 14, 24, 92, 86, 0xFF28559A.toInt())
+        fillRect(pixels, w, h, 268, 24, 346, 86, 0xFF8C2D4A.toInt())
+        // 6-slot cyan pip strip at y = 0.24 * h above board
+        val pipR = 8
+        val pipPitch = 28
+        val pipStartX = (w - 5 * pipPitch) / 2
+        val pipCy = (h * 0.24f).toInt()
+        val cyanBright = 0xFF18D6FF.toInt()
+        val cyanDim = 0xFF383E44.toInt()
+        for (i in 0 until 6) {
+            val cx = pipStartX + i * pipPitch
+            val c = if (i < 4) cyanBright else cyanDim
+            for (y in (pipCy - pipR)..(pipCy + pipR)) {
+                for (x in (cx - pipR)..(cx + pipR)) {
+                    val dx = x - cx
+                    val dy = y - pipCy
+                    if (dx * dx + dy * dy <= pipR * pipR) pixels[y * w + x] = c
+                }
+            }
+        }
+        // Golden 7x7 board
+        val bl = 18
+        val bt = 310
+        val br = 342
+        val bb = 634
+        paintBoard(pixels, w, h, bl, bt, br, bb, rows = 7, cols = 7, gapPx = 3)
+
+        val cal = AutoBoardCalibrator.calibrate(pixels, w, h, allowGridEstimation = true)
+        assertTrue("Golden frame board must be detected: ${cal.reason}", cal.found)
+        val roi = cal.roi!!
+        assertEquals(7, cal.estimatedRows)
+        assertEquals(7, cal.estimatedCols)
+
+        val strip = com.example.vision.PipReader.autoLocateStrip(pixels, w, h, roi)
+        assertNotNull("Cyan pip strip must be located", strip)
+        val pipRead = com.example.vision.PipReader.readStrip(pixels, w, h, strip!!)
+        assertEquals(6, pipRead.totalSlots)
+        assertEquals(4, pipRead.filledCount)
+
+        val analysis = com.example.vision.BoardSampler.analyzeGrid(
+            argbPixels = pixels,
+            imageWidth = w,
+            imageHeight = h,
+            roi = roi,
+            rows = 7,
+            cols = 7,
+            activePalette = com.example.model.PieceColor.PALETTE_6,
+            normalPrototypes = com.example.vision.HsvClassifier.DEFAULT_NORMAL_PROTOTYPES,
+            assistPrototypes = com.example.vision.HsvClassifier.DEFAULT_ASSIST_PROTOTYPES,
+            assistOption = com.example.model.ColorBlindAssistOption.OFF,
+            currentProfile = com.example.vision.ColorProfileKind.NORMAL,
+            enableSpecialDetector = false
+        )
+        assertEquals("Golden synthetic board should have 0 unknowns", 0, analysis.board.unknownCount())
+    }
 }

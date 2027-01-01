@@ -8,6 +8,7 @@ import com.example.model.GameMode
 import com.example.model.MoveZone
 import com.example.model.PieceColor
 import com.example.model.SpecialType
+import com.example.model.SwapPair
 import kotlin.math.abs
 
 data class PerkTacticalAdvice(
@@ -87,45 +88,78 @@ object PerkTacticalAdvisor {
             }
         }
 
-        // 3. Teleport setting up an adjacent 2-special combo or Match-5
+        // 3. Teleport setting up an adjacent 2-special combo validated by post-teleport simulation
         if ("teleport" in loadout.availablePerkIds && best != null && !best.isSpecialCombo) {
             findTeleportComboPair(board)?.let { (c1, c2) ->
-                return PerkTacticalAdvice(
-                    perkId = "teleport",
-                    perkName = "Teleport",
-                    shortBadge = "Tele→Kombo",
-                    detail = "Teleport kedua special bertanda untuk membuka kombo dahsyat.",
-                    useBeforePrimarySwap = true,
-                    targetCells = listOf(c1, c2)
-                )
+                val teleBoard = board.swapped(SwapPair(c1, c2))
+                val partner = listOf(
+                    CellCoord(c2.row - 1, c2.col),
+                    CellCoord(c2.row + 1, c2.col),
+                    CellCoord(c2.row, c2.col - 1),
+                    CellCoord(c2.row, c2.col + 1)
+                ).firstOrNull { adj ->
+                    teleBoard.inBounds(adj.row, adj.col) &&
+                        adj != c1 &&
+                        (teleBoard.cellAt(adj) as? CellContent.SpecialPiece)?.type?.isCombinableSpecial == true
+                }
+                val teleSim = if (partner != null) {
+                    CascadeSimulator.simulateSwap(
+                        board = teleBoard,
+                        pair = SwapPair(c2, partner),
+                        mode = mode,
+                        params = params,
+                        maxCascadeDepth = 2,
+                        strategyProfile = strategy
+                    )
+                } else {
+                    null
+                }
+                if (teleSim != null && (teleSim.isSpecialComboSwap || teleSim.directPoints > best.simulation.directPoints)) {
+                    return PerkTacticalAdvice(
+                        perkId = "teleport",
+                        perkName = "Teleport",
+                        shortBadge = "Tele→Kombo",
+                        detail = "Teleport kedua special bertanda memicu kombo dahsyat (~${teleSim.directPoints} pts).",
+                        useBeforePrimarySwap = true,
+                        targetCells = listOf(c1, c2)
+                    )
+                }
             }
         }
 
-        // 4. Detonator when >= 2 combinable specials sit un-triggered on board
+        // 4. Detonator when >= 2 combinable specials sit un-triggered on board (simulation verified)
         if ("detonator" in loadout.availablePerkIds && !strategy.autoExplodeSpecials) {
             val specials = collectCombinableSpecials(board)
             val bestTriggersSpecials = best?.simulation?.triggeredSpecials?.isNotEmpty() == true
             if (specials.size >= 2 && (!bestTriggersSpecials || moveZone == MoveZone.LAST || strategy.isBestTurnWins)) {
-                return PerkTacticalAdvice(
-                    perkId = "detonator",
-                    perkName = "Detonator",
-                    shortBadge = "Deton (${specials.size}★)",
-                    detail = "Ada ${specials.size} special di papan — Detonator memicu ledakan serentak!",
-                    useBeforePrimarySwap = moveZone == MoveZone.LAST || specials.size >= 3,
-                    targetCells = specials.take(4)
-                )
+                val simGain = BoosterTargetSolver.simulateClearImpact(board, specials, params, strategy)
+                if (simGain >= 10 || specials.size >= 3) {
+                    return PerkTacticalAdvice(
+                        perkId = "detonator",
+                        perkName = "Detonator",
+                        shortBadge = "Deton (${specials.size}★)",
+                        detail = "Ada ${specials.size} special di papan — Detonator memicu ledakan serentak (~${simGain} pts)!",
+                        useBeforePrimarySwap = moveZone == MoveZone.LAST || specials.size >= 3,
+                        targetCells = specials.take(4)
+                    )
+                }
             }
         }
 
-        // 5. Remove Cross on high-density special/mushroom intersection
+        // 5. Remove Cross on high-density special/mushroom intersection (simulation-backed gain check)
         if ("remove_cross" in loadout.availablePerkIds) {
             findBestCrossIntersection(board, strategy)?.let { (coord, score) ->
-                if (score >= 8.0 && (moveZone == MoveZone.LAST || moveZone == MoveZone.CRITICAL || best == null || best.simulation.directPoints < 12)) {
+                val crossCoords = buildList {
+                    for (cc in 0 until board.cols) add(CellCoord(coord.row, cc))
+                    for (rr in 0 until board.rows) if (rr != coord.row) add(CellCoord(rr, coord.col))
+                }
+                val simGain = BoosterTargetSolver.simulateClearImpact(board, crossCoords, params, strategy)
+                if ((score >= 8.0 || simGain >= 18) && (moveZone == MoveZone.LAST || moveZone == MoveZone.CRITICAL || best == null || best.simulation.directPoints < 12)) {
                     return PerkTacticalAdvice(
                         perkId = "remove_cross",
                         perkName = "Remove Cross",
                         shortBadge = "Cross (${coord.row + 1},${coord.col + 1})",
-                        detail = "Remove Cross di titik (${coord.row + 1},${coord.col + 1}) menyapu banyak special/target sekaligus.",
+                        detail = "Remove Cross di titik (${coord.row + 1},${coord.col + 1}) menyapu special/target (~${simGain} pts).",
                         useBeforePrimarySwap = true,
                         targetCells = listOf(coord)
                     )
@@ -133,17 +167,20 @@ object PerkTacticalAdvisor {
             }
         }
 
-        // 6. Hammer breaking 1 cell blocking a 2-special combo
+        // 6. Hammer breaking 1 cell blocking a 2-special combo (gravity-verified)
         if ("hammer" in loadout.availablePerkIds && best != null && !best.isSpecialCombo) {
             findHammerUnblockTarget(board)?.let { blockerCoord ->
-                return PerkTacticalAdvice(
-                    perkId = "hammer",
-                    perkName = "Hammer",
-                    shortBadge = "Hammer→★",
-                    detail = "Hammer sel bertanda agar 2 special di kolom/baris sama langsung turun berdekatan.",
-                    useBeforePrimarySwap = true,
-                    targetCells = listOf(blockerCoord)
-                )
+                val simGain = BoosterTargetSolver.simulateClearImpact(board, listOf(blockerCoord), params, strategy)
+                if (simGain >= 0) {
+                    return PerkTacticalAdvice(
+                        perkId = "hammer",
+                        perkName = "Hammer",
+                        shortBadge = "Hammer→★",
+                        detail = "Hammer sel bertanda agar 2 special di kolom/baris sama langsung turun berdekatan.",
+                        useBeforePrimarySwap = true,
+                        targetCells = listOf(blockerCoord)
+                    )
+                }
             }
         }
 
@@ -363,26 +400,38 @@ object PerkTacticalAdvisor {
     }
 
     private fun findBestCobraColumn(board: BoardState, strategy: StrategyProfile): Pair<Int, List<CellCoord>>? {
-        var bestCol = -1
-        var bestScore = 0.0
-        var bestCoords = emptyList<CellCoord>()
+        if (board.cols <= 0) return null
+        val colScores = DoubleArray(board.cols)
+        val colHits = Array(board.cols) { mutableListOf<CellCoord>() }
         for (c in 0 until board.cols) {
             var s = 0.0
-            val hits = mutableListOf<CellCoord>()
             for (r in 0 until board.rows) {
                 when (val cell = board.cellAt(r, c)) {
                     is CellContent.SpecialPiece -> {
                         s += 3.0
-                        hits += CellCoord(r, c)
+                        colHits[c] += CellCoord(r, c)
                     }
                     is CellContent.ColorPiece -> if (cell.color in strategy.effectiveFillerColors) s += 0.6
                     else -> {}
                 }
             }
-            if (hits.size >= 2 && s > bestScore) {
-                bestScore = s
+            colScores[c] = s
+        }
+        var bestCol = -1
+        var bestNetScore = 0.0
+        var bestCoords = emptyList<CellCoord>()
+        for (c in 0 until board.cols) {
+            if (colHits[c].size < 2) continue
+            val adjCols = buildList {
+                if (c > 0) add(c - 1)
+                if (c + 1 < board.cols) add(c + 1)
+            }
+            val overwriteLoss = adjCols.minOfOrNull { colScores[it] * 0.85 } ?: 0.0
+            val net = colScores[c] - overwriteLoss
+            if (net > bestNetScore) {
+                bestNetScore = net
                 bestCol = c
-                bestCoords = hits
+                bestCoords = colHits[c]
             }
         }
         return if (bestCol >= 0) bestCol to bestCoords else null

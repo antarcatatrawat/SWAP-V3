@@ -144,9 +144,10 @@ class LiveCaptureService : Service() {
         powerManager = getSystemService(PowerManager::class.java)
         val windowManager = getSystemService(WindowManager::class.java)
 
-        overlayCoordinator = LiveCaptureOverlayCoordinator(this, windowManager, store)
+        val datasetStore = com.example.model.LocalTrainingDatasetStore(this)
+        overlayCoordinator = LiveCaptureOverlayCoordinator(this, windowManager, store, datasetStore)
         hudCoordinator = LiveCaptureHudCoordinator(store, autoLoop)
-        frameProcessor = LiveCaptureFrameProcessor(store, autoLoop) { stopHandled }
+        frameProcessor = LiveCaptureFrameProcessor(store, autoLoop, datasetStore) { stopHandled }
 
         overlayCoordinator.updateDisplayMetrics()
         val snap = store.load()

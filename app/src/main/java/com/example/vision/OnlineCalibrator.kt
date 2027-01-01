@@ -25,6 +25,10 @@ class OnlineCalibrator(
 
     fun assistPrototypes(): Map<PieceColor, HsvColor> = synchronized(lock) { assistMap.toMap() }
 
+    fun manualCorrectedNormalColors(): Set<PieceColor> = synchronized(lock) { manualCorrectedNormal.toSet() }
+
+    fun manualCorrectedAssistColors(): Set<PieceColor> = synchronized(lock) { manualCorrectedAssist.toSet() }
+
     /**
      * Stronger supervised update triggered when a user taps a frozen cell and picks its true color.
      */
@@ -106,11 +110,16 @@ class OnlineCalibrator(
         val blendedV = (current.v * (1f - alpha) + sample.v * alpha)
             .coerceIn((anchor.v - 0.22f).coerceAtLeast(0.25f), (anchor.v + 0.22f).coerceAtMost(1.0f))
 
-        // Prevent chromatic prototypes from colliding with another color's anchor
+        // Prevent chromatic prototypes from colliding with either another color's anchor or active adapted target
         if (color != PieceColor.WHITE) {
-            val tooCloseToOther = anchorMap.any { (otherColor, otherProto) ->
-                otherColor != color && otherColor != PieceColor.WHITE &&
-                    HsvClassifier.circularHueDist(clampedH, otherProto.h) < minAnchorSepDeg
+            val tooCloseToOther = anchorMap.any { (otherColor, anchorProto) ->
+                if (otherColor == color || otherColor == PieceColor.WHITE) {
+                    false
+                } else {
+                    val activeProto = targetMap[otherColor]
+                    HsvClassifier.circularHueDist(clampedH, anchorProto.h) < minAnchorSepDeg ||
+                        (activeProto != null && HsvClassifier.circularHueDist(clampedH, activeProto.h) < minAnchorSepDeg)
+                }
             }
             if (tooCloseToOther) return false
         }
@@ -136,7 +145,12 @@ class OnlineCalibrator(
         resetProfile(ColorProfileKind.ASSIST)
     }
 
-    fun loadFrom(normal: Map<PieceColor, HsvColor>?, assist: Map<PieceColor, HsvColor>?) = synchronized(lock) {
+    fun loadFrom(
+        normal: Map<PieceColor, HsvColor>?,
+        assist: Map<PieceColor, HsvColor>?,
+        manualNormal: Set<PieceColor> = emptySet(),
+        manualAssist: Set<PieceColor> = emptySet()
+    ) = synchronized(lock) {
         if (!normal.isNullOrEmpty()) {
             normalMap.clear()
             normalMap.putAll(HsvClassifier.DEFAULT_NORMAL_PROTOTYPES)
@@ -147,23 +161,44 @@ class OnlineCalibrator(
             assistMap.putAll(HsvClassifier.DEFAULT_ASSIST_PROTOTYPES)
             assistMap.putAll(assist)
         }
+        manualCorrectedNormal.clear()
+        manualCorrectedNormal.addAll(manualNormal)
+        manualCorrectedAssist.clear()
+        manualCorrectedAssist.addAll(manualAssist)
     }
 
     private fun circularMeanHsv(samples: List<HsvColor>): HsvColor {
+        if (samples.isEmpty()) return HsvColor(0f, 0f, 0f)
+        // Pass 1: saturation-weighted circular mean
+        val pass1 = weightedCircularMean(samples)
+        if (samples.size < 4) return pass1
+        // Pass 2: trim strong hue or saturation/value outliers before computing final mean
+        val inliers = samples.filter { item ->
+            HsvClassifier.circularHueDist(item.h, pass1.h) <= 28f &&
+                abs(item.s - pass1.s) <= 0.28f &&
+                abs(item.v - pass1.v) <= 0.28f
+        }
+        return if (inliers.size >= 2) weightedCircularMean(inliers) else pass1
+    }
+
+    private fun weightedCircularMean(samples: List<HsvColor>): HsvColor {
         var sinSum = 0.0
         var cosSum = 0.0
         var sSum = 0.0
         var vSum = 0.0
+        var wSum = 0.0
         for (item in samples) {
+            val weight = (0.3f + item.s).toDouble()
             val rad = Math.toRadians(item.h.toDouble())
-            sinSum += sin(rad)
-            cosSum += cos(rad)
-            sSum += item.s
-            vSum += item.v
+            sinSum += sin(rad) * weight
+            cosSum += cos(rad) * weight
+            sSum += item.s * weight
+            vSum += item.v * weight
+            wSum += weight
         }
-        val n = samples.size.coerceAtLeast(1)
-        val avgH = ((Math.toDegrees(atan2(sinSum / n, cosSum / n)).toFloat()) + 360f) % 360f
-        return HsvColor(avgH, (sSum / n).toFloat(), (vSum / n).toFloat())
+        val denom = wSum.coerceAtLeast(1e-6)
+        val avgH = ((Math.toDegrees(atan2(sinSum / denom, cosSum / denom)).toFloat()) + 360f) % 360f
+        return HsvColor(avgH, (sSum / denom).toFloat(), (vSum / denom).toFloat())
     }
 
     private fun blendHueCircular(h1: Float, h2: Float, alpha: Float): Float {

@@ -9,6 +9,7 @@ import com.example.engine.RefillSessionTracker
 import com.example.engine.StrategyProfileResolver
 import com.example.model.AutoLoopState
 import com.example.model.BoardStabilityThresholds
+import com.example.model.BoardState
 import com.example.model.CalibrationSnapshot
 import com.example.model.CalibrationStore
 import com.example.model.CellContent
@@ -16,15 +17,21 @@ import com.example.model.EngineSpeedPreset
 import com.example.model.GameMode
 import com.example.model.HapticCue
 import com.example.model.KillSwitchConfig
+import com.example.model.LocalTrainingDatasetStore
 import com.example.model.ModifierId
 import com.example.model.PieceColor
+import com.example.model.SwapPair
 import com.example.model.ThermalLevel
+import com.example.model.TurnOutcomeSample
+import com.example.model.toCompactTokenRows
 import com.example.vision.AutoBoardCalibrator
 import com.example.vision.BoardSampler
 import com.example.vision.NormalizedRoi
 import com.example.vision.OnlineCalibrator
+import com.example.vision.PhysicsDiffValidator
 import com.example.vision.RoiTracker
 import com.example.vision.RoiTrackingStatus
+import com.example.vision.TemporalLabEma
 
 /**
  * Pure hard-gate preventing recommendation evaluation or publishing whenever the
@@ -101,11 +108,30 @@ internal fun shouldApplyShimmerGrace(
 internal class LiveCaptureFrameProcessor(
     private val store: CalibrationStore,
     private val autoLoop: AutoLoopController,
+    private val datasetStore: LocalTrainingDatasetStore? = null,
     private val isStopHandled: () -> Boolean
 ) {
+    private data class PendingTurnOutcomeRecord(
+        val boardSig: Long,
+        val board: BoardState,
+        val mode: GameMode,
+        val officialModeId: String?,
+        val modifiers: Set<ModifierId>,
+        val paletteSize: Int,
+        val baselineScore: Int,
+        val swap: SwapPair?,
+        val expectedDirectPoints: Int?,
+        val expectedEv: Double?,
+        val expectedP25: Double?,
+        val expectedP90: Double?,
+        val predictedDeadRisk: Double?,
+        val predictedExtraCascadeProb: Double?
+    )
+
     private val stabilityTracker = BoardStabilityTracker()
     private val recStabilizer = OverlayRecommendationStabilizer()
     private val roiTracker = RoiTracker()
+    private val temporalLabEma = TemporalLabEma()
     val onlineCalibrator = OnlineCalibrator()
     val refillTracker = RefillSessionTracker()
 
@@ -119,7 +145,9 @@ internal class LiveCaptureFrameProcessor(
     private var boardUnstableGraceStreak: Int = 0
     private var reusablePixels: IntArray? = null
     private var lastEvaluatedBoardSig: Long? = null
+    private var lastOnlineCalibratedSig: Long? = null
     private var lastStaticHeartbeatMs: Long = 0L
+    private var pendingTurnOutcome: PendingTurnOutcomeRecord? = null
 
     fun initFromSnapshot(snap: CalibrationSnapshot, initialRoi: NormalizedRoi) {
         roiTracker.reset(initialRoi)
@@ -128,7 +156,12 @@ internal class LiveCaptureFrameProcessor(
         }
         lastObservedAutoTrack = snap.autoTrackRoiEnabled
         lastObservedManualRoi = if (!snap.autoTrackRoiEnabled) initialRoi else null
-        onlineCalibrator.loadFrom(snap.normalPrototypes, snap.assistPrototypes)
+        onlineCalibrator.loadFrom(
+            normal = snap.normalPrototypes,
+            assist = snap.assistPrototypes,
+            manualNormal = snap.manualCorrectedNormal,
+            manualAssist = snap.manualCorrectedAssist
+        )
     }
 
     fun resetForResize(resRoi: NormalizedRoi) {
@@ -140,9 +173,12 @@ internal class LiveCaptureFrameProcessor(
         lastDecisionWasLobby = false
         boardUnstableGraceStreak = 0
         lastEvaluatedBoardSig = null
+        lastOnlineCalibratedSig = null
+        pendingTurnOutcome = null
         stabilityTracker.reset()
         recStabilizer.reset()
         refillTracker.reset()
+        temporalLabEma.reset()
         roiTracker.reset(resRoi)
     }
 
@@ -153,8 +189,11 @@ internal class LiveCaptureFrameProcessor(
         lastUnknownRatio = 1f
         boardUnstableGraceStreak = 0
         lastEvaluatedBoardSig = null
+        lastOnlineCalibratedSig = null
+        pendingTurnOutcome = null
         stabilityTracker.reset()
         recStabilizer.reset()
+        temporalLabEma.reset()
     }
 
     fun invalidateDigest() {
@@ -170,9 +209,12 @@ internal class LiveCaptureFrameProcessor(
         lastDecisionWasLobby = false
         boardUnstableGraceStreak = 0
         lastEvaluatedBoardSig = null
+        lastOnlineCalibratedSig = null
+        pendingTurnOutcome = null
         stabilityTracker.reset()
         recStabilizer.reset()
         refillTracker.reset()
+        temporalLabEma.reset()
     }
 
     suspend fun processFrame(
@@ -206,7 +248,12 @@ internal class LiveCaptureFrameProcessor(
         if (cfg.calibrationVersion != lastCalibrationVersion) {
             lastCalibrationVersion = cfg.calibrationVersion
             val snap = store.load()
-            onlineCalibrator.loadFrom(snap.normalPrototypes, snap.assistPrototypes)
+            onlineCalibrator.loadFrom(
+                normal = snap.normalPrototypes,
+                assist = snap.assistPrototypes,
+                manualNormal = snap.manualCorrectedNormal,
+                manualAssist = snap.manualCorrectedAssist
+            )
             lastFrameDigest = 0L
         }
 
@@ -261,9 +308,12 @@ internal class LiveCaptureFrameProcessor(
             stabilityTracker.reset()
             recStabilizer.reset()
             refillTracker.reset()
+            temporalLabEma.reset()
             hudCoordinator.resetForRecalibrate(nowMs)
             boardUnstableGraceStreak = 0
             lastDecisionWasLobby = false
+            lastOnlineCalibratedSig = null
+            pendingTurnOutcome = null
         }
 
         val calIntervalMs = when (st.thermalLevel) {
@@ -283,15 +333,23 @@ internal class LiveCaptureFrameProcessor(
         val expectedGridDim = if (isSuperSizedMode) cfg.superSizedGridSize.coerceIn(8, 9) else 7
         val palette = PieceColor.defaultForSize(cfg.paletteSize)
 
+        val boardExcludes = buildList {
+            mask?.takeIf { it.isValidExclude() }?.let(::add)
+            for (er in st.markerExcludeRects) {
+                if (er.isValidExclude()) add(er)
+            }
+        }
+
         if (!cfg.autoTrackRoiEnabled) {
             activeRows = expectedGridDim
             activeCols = expectedGridDim
             roiTracker.syncManualRoi(activeRoi, activeRows, activeCols)
-            if (st.roiTrackingStatus != RoiTrackingStatus.MANUAL) {
+            if (st.roiTrackingStatus != RoiTrackingStatus.MANUAL || forceRecal) {
                 LiveCaptureSessionBus.updateState {
                     it.copy(
                         roiTrackingStatus = RoiTrackingStatus.MANUAL,
-                        roiReason = "Pelacakan otomatis dijeda (Manual)"
+                        roiReason = "Pelacakan otomatis dijeda (Manual)",
+                        recalibrateTrigger = if (forceRecal && it.recalibrateTrigger == st.recalibrateTrigger) 0L else it.recalibrateTrigger
                     )
                 }
             }
@@ -305,7 +363,8 @@ internal class LiveCaptureFrameProcessor(
                 activePalette = palette,
                 excludeTopFrac = 0.08f,
                 excludeRect = mask,
-                expectedGridDim = expectedGridDim
+                expectedGridDim = expectedGridDim,
+                excludeRects = boardExcludes
             )
             val holdLimit = if (lastDecisionWasLobby) 3 else 8
             val decision = roiTracker.observe(
@@ -324,6 +383,7 @@ internal class LiveCaptureFrameProcessor(
                 hudCoordinator.onRoiShifted()
                 stabilityTracker.reset()
                 recStabilizer.reset()
+                temporalLabEma.reset()
             }
 
             val roiChanged = decision.roi.maxEdgeDelta(cfg.roi) > 0.002f ||
@@ -376,7 +436,7 @@ internal class LiveCaptureFrameProcessor(
                 lastEvaluatedBoardSig = null
                 return
             }
-        } else if (forceRecal && !isVeryDark) {
+        } else if (forceRecal) {
             LiveCaptureSessionBus.updateState { cur ->
                 if (cur.recalibrateTrigger == st.recalibrateTrigger) cur.copy(recalibrateTrigger = 0L) else cur
             }
@@ -423,12 +483,6 @@ internal class LiveCaptureFrameProcessor(
         }
         lastFrameDigest = digest
 
-        val boardExcludes = buildList {
-            mask?.takeIf { it.isValidExclude() }?.let(::add)
-            for (er in st.markerExcludeRects) {
-                if (er.isValidExclude()) add(er)
-            }
-        }
         val analysis = BoardSampler.analyzeGrid(
             argbPixels = pixels,
             imageWidth = w,
@@ -444,7 +498,8 @@ internal class LiveCaptureFrameProcessor(
             enableSpecialDetector = cfg.killSwitch.enableSpecialDetector,
             detectMushrooms = hudPass.strategy.mushroomsEnabled || cfg.params.isMushrooms(),
             excludeRects = boardExcludes,
-            enableFrozenFeudDetection = hudPass.strategy.frozenFeudEnabled
+            enableFrozenFeudDetection = hudPass.strategy.frozenFeudEnabled,
+            temporalEma = temporalLabEma
         )
         lastUnknownRatio = analysis.board.unknownRatio()
         hudCoordinator.lastObservedBoardColors = analysis.observedDistinctColors.takeIf { it in 5..7 }
@@ -465,6 +520,8 @@ internal class LiveCaptureFrameProcessor(
             LiveCaptureSessionBus.releaseAllLocks()
             hudCoordinator.onLobbyUnlockedReset()
             refillTracker.reset()
+            temporalLabEma.reset()
+            pendingTurnOutcome = null
         }
 
         if (decision.isBlockedOrBlack) {
@@ -473,6 +530,7 @@ internal class LiveCaptureFrameProcessor(
             lastCalibrateTimeMs = 0L
             lastEvaluatedBoardSig = null
             recStabilizer.reset()
+            temporalLabEma.reset()
             LiveCaptureSessionBus.updateState {
                 it.copy(
                     status = CaptureStatus.BLOCKED_SECURE,
@@ -531,6 +589,8 @@ internal class LiveCaptureFrameProcessor(
         if (readySnap.isNewMatchDetected) {
             hudCoordinator.onNewMatchDetected()
             refillTracker.reset()
+            temporalLabEma.reset()
+            pendingTurnOutcome = null
         }
         readySnap.pendingHapticCue?.let { cue ->
             if (cfg.killSwitch.enableHapticTurnAlert) onHapticCue(cue)
@@ -585,22 +645,91 @@ internal class LiveCaptureFrameProcessor(
         }
 
         val freshState = LiveCaptureSessionBus.state.value
+        val ds = datasetStore
         if (decision.isStable && !isVeryDark && lastUnknownRatio <= 0.15f && !hardBlocked) {
-            val highConfObs = analysis.cellDetails.mapNotNull { detail ->
-                val color = (detail.content as? CellContent.ColorPiece)?.takeIf { !it.uncertainKind && it.blocker.isNone }?.color
-                if (color != null) Triple(color, detail.sampledHsv, detail.confidence to detail.secondMargin) else null
+            val pending = pendingTurnOutcome
+            val transitionOccurred = pending != null && pending.boardSig != boardStructuralSig
+            if (transitionOccurred) {
+                hudCoordinator.triggerTransitionOcrBurst(nowMs)
             }
-            if (highConfObs.size >= 12) {
-                onlineCalibrator.learnFromStableFrame(
-                    profile = decision.profileToUse,
-                    observations = highConfObs,
-                    boardUnknownRatio = lastUnknownRatio
+            val diffAudit = if (transitionOccurred && pending != null && pending.swap != null) {
+                PhysicsDiffValidator.auditTransition(
+                    preBoard = pending.board,
+                    recommendedSwap = pending.swap,
+                    postBoard = analysis.board,
+                    mode = pending.mode,
+                    params = freshState.effectiveParams,
+                    strategyProfile = hudPass.strategy
+                )
+            } else null
+
+            if (transitionOccurred &&
+                pending != null &&
+                ds != null &&
+                store.load().optInLocalDatasetLogging
+            ) {
+                val deltaScore = freshState.effectiveParams.currentScore - pending.baselineScore
+                if (deltaScore in 1..20_000) {
+                    ds.recordTurnOutcome(
+                        sample = TurnOutcomeSample(
+                            timestampMs = nowMs,
+                            mode = pending.mode,
+                            officialModeId = pending.officialModeId,
+                            modifiers = pending.modifiers,
+                            rows = pending.board.rows,
+                            cols = pending.board.cols,
+                            paletteSize = pending.paletteSize,
+                            preBoardTokens = pending.board.toCompactTokenRows(),
+                            recommendedSwap = pending.swap,
+                            expectedDirectPoints = pending.expectedDirectPoints,
+                            expectedEv = pending.expectedEv,
+                            expectedP25 = pending.expectedP25,
+                            expectedP90 = pending.expectedP90,
+                            predictedDeadRisk = pending.predictedDeadRisk,
+                            predictedExtraCascadeProb = pending.predictedExtraCascadeProb,
+                            observedScoreDelta = deltaScore,
+                            observedPostBoardTokens = analysis.board.toCompactTokenRows()
+                        ),
+                        optInEnabled = true
+                    )
+                }
+                pendingTurnOutcome = null
+            }
+            if (boardStructuralSig != lastOnlineCalibratedSig) {
+                val flaggedCoords = if (diffAudit != null) {
+                    (diffAudit.flaggedFalseBlockers + diffAudit.flaggedFalseSpecials).toSet()
+                } else emptySet()
+                val highConfObs = analysis.cellDetails.mapNotNull { detail ->
+                    if (detail.coord in flaggedCoords) return@mapNotNull null
+                    val color = (detail.content as? CellContent.ColorPiece)?.takeIf { !it.uncertainKind && it.blocker.isNone }?.color
+                    if (color != null) Triple(color, detail.wbCorrectedHsv, detail.confidence to detail.secondMargin) else null
+                }
+                if (highConfObs.size >= 12) {
+                    onlineCalibrator.learnFromStableFrame(
+                        profile = decision.profileToUse,
+                        observations = highConfObs,
+                        boardUnknownRatio = lastUnknownRatio
+                    )
+                    lastOnlineCalibratedSig = boardStructuralSig
+                }
+            }
+            val refillSessionKey = RefillSessionTracker.buildSessionKey(
+                strategy = hudPass.strategy,
+                profileKind = decision.profileToUse.name
+            )
+            if (transitionOccurred && pending != null && (diffAudit?.isReliableForLearning != false)) {
+                refillTracker.observeBoardTransition(
+                    preBoard = pending.board,
+                    recommendedSwap = pending.swap,
+                    postBoard = analysis.board,
+                    sessionKey = refillSessionKey
+                )
+            } else {
+                refillTracker.observeStableBoard(
+                    board = analysis.board,
+                    sessionKey = refillSessionKey
                 )
             }
-            refillTracker.observeStableBoard(
-                board = analysis.board,
-                sessionKey = "${hudPass.effectiveMode.name}:${decision.profileToUse.name}"
-            )
         }
         val effectiveKillSwitch = resolveEffectiveKillSwitch(cfg, freshState)
         val eval = RecommendationEngineV2.evaluate(
@@ -612,6 +741,31 @@ internal class LiveCaptureFrameProcessor(
             refillDistribution = refillTracker.current(),
             boosterHysteresis = freshState.boosterTargetHysteresis
         )
+        if (eval is EvaluationResult.Recommendations &&
+            eval.moves.isNotEmpty() &&
+            !hardBlocked &&
+            lastUnknownRatio <= 0.15f &&
+            ds != null &&
+            store.load().optInLocalDatasetLogging
+        ) {
+            val top = eval.moves.first()
+            pendingTurnOutcome = PendingTurnOutcomeRecord(
+                boardSig = boardStructuralSig,
+                board = analysis.board,
+                mode = hudPass.effectiveMode,
+                officialModeId = freshState.effectiveParams.selectedOfficialModeId,
+                modifiers = freshState.effectiveParams.activeModifiers,
+                paletteSize = hudPass.palette.size,
+                baselineScore = freshState.effectiveParams.currentScore,
+                swap = top.swap,
+                expectedDirectPoints = top.simulation.directPoints,
+                expectedEv = top.pointsEv,
+                expectedP25 = top.pointsP25,
+                expectedP90 = top.pointsP90,
+                predictedDeadRisk = top.deadBoardRisk,
+                predictedExtraCascadeProb = top.extraCascadeProbability
+            )
+        }
 
         LiveCaptureSessionBus.updateState {
             it.copy(
@@ -914,6 +1068,11 @@ internal fun computeFrameDigestKey(
     digest = digest * 31L + ep.boosterActivationsThisTurn
     digest = digest * 31L + (if (ep.shieldActive) 1L else 0L)
     digest = digest * 31L + ep.stakesMultiplier
+    digest = digest * 31L + (st.modeClassification?.mode?.ordinal ?: -1)
+    digest = digest * 31L + (st.modeClassification?.officialModeId?.hashCode() ?: 0)
+    digest = digest * 31L + st.status.ordinal
+    digest = digest * 31L + (if (st.isPaused) 1L else 0L)
+    digest = digest * 31L + st.activeProfile.ordinal
     val r = cfg.roi.clamped()
     digest = digest * 31L + r.left.toBits()
     digest = digest * 31L + r.top.toBits()
@@ -943,14 +1102,14 @@ internal fun computeFrameDigestKey(
         }
     }
 
-    // Coarse global frame sampling (HUD + surround)
+    // Coarse global frame sampling (HUD + surround), 5-bit RGB quantization absorbs 1-LSB encoder noise
     val dxStep = maxOf(8, w / 16)
     val dyStep = maxOf(8, h / 22)
     for (y in dyStep until h step dyStep) {
         val rowOff = y * w
         for (x in dxStep until w step dxStep) {
             if (exBounds.isNotEmpty() && isExcludedDigestPixel(x, y, exBounds)) continue
-            digest = digest * 31L + pixels[rowOff + x]
+            digest = digest * 31L + (pixels[rowOff + x] and 0x00F8F8F8)
         }
     }
 
@@ -968,7 +1127,7 @@ internal fun computeFrameDigestKey(
         for (gx in 0 until roiGrid) {
             val x = (roiL + ((gx + 0.5f) * roiSpanW / roiGrid).toInt()).coerceIn(roiL, roiR - 1)
             if (exBounds.isNotEmpty() && isExcludedDigestPixel(x, y, exBounds)) continue
-            digest = digest * 31L + pixels[rowOff + x]
+            digest = digest * 31L + (pixels[rowOff + x] and 0x00F8F8F8)
         }
     }
     return digest

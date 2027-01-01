@@ -70,7 +70,8 @@ enum class SpecialType(val shortCode: String, val displayName: String) {
 
     val isCombinableSpecial: Boolean
         get() = this == ARROW_H || this == ARROW_V || this == BOMB ||
-            this == LIGHTNING || this == CROSSHAIR || this == FIREWORK || this == CRYSTAL
+            this == LIGHTNING || this == CROSSHAIR || this == ZAPPER ||
+            this == FIREWORK || this == CRYSTAL
 }
 
 data class BlockerState(
@@ -83,19 +84,33 @@ data class BlockerState(
     val isNone: Boolean get() = !frozen && !locked && !covered && counter == null
 }
 
+data class CellBelief(
+    val topColor: PieceColor? = null,
+    val topProb: Float = 1f,
+    val runnerUpColor: PieceColor? = null,
+    val runnerUpProb: Float = 0f,
+    val topSpecial: SpecialType? = null,
+    val specialProb: Float = 0f
+) {
+    val entropyProxy: Float
+        get() = if (runnerUpProb <= 0.01f) 0f else (runnerUpProb / (topProb + runnerUpProb).coerceAtLeast(0.01f)).coerceIn(0f, 0.5f)
+}
+
 sealed interface CellContent {
     data class ColorPiece(
         val color: PieceColor,
         val blocker: BlockerState = BlockerState(),
         val confidence: Float = 1f,
-        val uncertainKind: Boolean = false
+        val uncertainKind: Boolean = false,
+        val belief: CellBelief? = null
     ) : CellContent
 
     data class SpecialPiece(
         val type: SpecialType,
         val baseColor: PieceColor? = null,
         val blocker: BlockerState = BlockerState(),
-        val confidence: Float = 1f
+        val confidence: Float = 1f,
+        val belief: CellBelief? = null
     ) : CellContent
 
     data object Empty : CellContent

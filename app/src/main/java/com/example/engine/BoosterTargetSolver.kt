@@ -33,6 +33,7 @@ data class BoosterTargetRecommendation(
     val isPreviewOnly: Boolean = false,
     val isEstimated: Boolean = false,
     val missingRequirementWarning: String? = null,
+    val simulatedPointsEstimate: Int? = null,
     /** Raw internal numeric score used for 10% anti-flicker hysteresis comparison. */
     internal val rawScore: Double = 0.0
 ) {
@@ -263,6 +264,7 @@ object BoosterTargetSolver {
             }
         }
 
+        val simEst = simulateClearImpact(board, bestCells, params, strategy)
         val uncertainRatio = uncertainRatioOf(board, bestCells)
         val normalizedReadiness = (bestScore * 3.8).toInt().coerceIn(0, 100)
         val qMark = if (uncertainRatio >= 0.30f) "?" else ""
@@ -276,14 +278,15 @@ object BoosterTargetSolver {
             isReadyToActivate = normalizedReadiness >= threshold,
             shortLabel = label,
             detailReason = if (isHighVoltage) {
-                "Persimpangan B${bestR + 1}+K${bestC + 1} memaksimalkan rantai ≥2 warna sama."
+                "Persimpangan B${bestR + 1}+K${bestC + 1} memaksimalkan rantai ≥2 warna sama (~${simEst} pts)."
             } else {
-                "Persimpangan B${bestR + 1}+K${bestC + 1} menyapu special/target terbanyak."
+                "Persimpangan B${bestR + 1}+K${bestC + 1} menyapu special/target terbanyak (~${simEst} pts)."
             },
             targetCells = listOf(CellCoord(bestR, bestC)),
             targetRow = bestR,
             targetCol = bestC,
             uncertainTargetRatio = uncertainRatio,
+            simulatedPointsEstimate = simEst,
             rawScore = bestScore
         )
     }
@@ -312,8 +315,9 @@ object BoosterTargetSolver {
                 bestCoords = coords
             }
         }
+        val simEst = simulateClearImpact(board, bestCoords, params, strategy)
         val uncertainRatio = uncertainRatioOf(board, bestCoords)
-        val readiness = (bestScore * 6.5).toInt().coerceIn(0, 100)
+        val readiness = ((bestScore * 6.0) + simEst * 0.6).toInt().coerceIn(0, 100)
         val qMark = if (uncertainRatio >= 0.30f) "?" else ""
         val label = if (fixedMiddle) "Quack B${bestR + 1}$qMark" else "$shortName B${bestR + 1}$qMark"
         return BoosterTargetRecommendation(
@@ -325,14 +329,15 @@ object BoosterTargetSolver {
             isReadyToActivate = readiness >= threshold,
             shortLabel = label.take(20),
             detailReason = if (fixedMiddle) {
-                "Baris tengah B${bestR + 1} jadi jalur utama Quack Attack."
+                "Baris tengah B${bestR + 1} jadi jalur utama Quack Attack (~${simEst} pts)."
             } else {
-                "Baris B${bestR + 1} punya kepadatan target/special terbaik."
+                "Baris B${bestR + 1} punya kepadatan target/special terbaik (~${simEst} pts)."
             },
             targetCells = bestCoords.take(board.cols),
             targetRow = bestR,
             uncertainTargetRatio = uncertainRatio,
-            rawScore = bestScore
+            simulatedPointsEstimate = simEst,
+            rawScore = bestScore + simEst * 0.2
         )
     }
 
@@ -357,8 +362,9 @@ object BoosterTargetSolver {
                 bestCoords = coords
             }
         }
+        val simEst = simulateClearImpact(board, bestCoords, params, strategy)
         val uncertainRatio = uncertainRatioOf(board, bestCoords)
-        val readiness = (bestScore * 6.5).toInt().coerceIn(0, 100)
+        val readiness = ((bestScore * 6.0) + simEst * 0.6).toInt().coerceIn(0, 100)
         val qMark = if (uncertainRatio >= 0.30f) "?" else ""
         return BoosterTargetRecommendation(
             boosterId = id,
@@ -368,11 +374,12 @@ object BoosterTargetSolver {
             readinessThreshold = threshold,
             isReadyToActivate = readiness >= threshold,
             shortLabel = "$shortName K${bestC + 1}$qMark".take(20),
-            detailReason = "Kolom K${bestC + 1} paling padat target/special.",
+            detailReason = "Kolom K${bestC + 1} paling padat target/special (~${simEst} pts).",
             targetCells = bestCoords,
             targetCol = bestC,
             uncertainTargetRatio = uncertainRatio,
-            rawScore = bestScore
+            simulatedPointsEstimate = simEst,
+            rawScore = bestScore + simEst * 0.2
         )
     }
 
@@ -385,7 +392,8 @@ object BoosterTargetSolver {
         strategy: StrategyProfile,
         threshold: Int
     ): BoosterTargetRecommendation {
-        // Evaluate each column plus its best adjacent landing neighbor column
+        // Queen Cobra copies column c onto an adjacent neighbor target col (c-1 or c+1), overwriting it.
+        // Maximize copied column value minus the lost value of the weaker adjacent column being overwritten.
         val colScores = DoubleArray(board.cols) { c ->
             (0 until board.rows).sumOf { r ->
                 val coord = CellCoord(r, c)
@@ -395,20 +403,25 @@ object BoosterTargetSolver {
             }
         }
         var bestC = 0
-        var bestCombined = -1.0
+        var bestOverwriteCol = if (board.cols > 1) 1 else 0
+        var bestCombined = Double.NEGATIVE_INFINITY
         for (c in 0 until board.cols) {
-            val leftN = if (c > 0) colScores[c - 1] * 0.15 else 0.0
-            val rightN = if (c + 1 < board.cols) colScores[c + 1] * 0.15 else 0.0
-            val neighborBonus = maxOf(leftN, rightN)
-            val combined = colScores[c] + neighborBonus
-            if (combined > bestCombined) {
-                bestCombined = combined
+            val adjCols = buildList {
+                if (c > 0) add(c - 1)
+                if (c + 1 < board.cols) add(c + 1)
+            }
+            val overwriteTarget = adjCols.minByOrNull { colScores[it] } ?: c
+            val netGain = if (adjCols.isEmpty()) colScores[c] else colScores[c] - colScores[overwriteTarget] * 0.85
+            if (netGain > bestCombined) {
+                bestCombined = netGain
                 bestC = c
+                bestOverwriteCol = overwriteTarget
             }
         }
         val coords = (0 until board.rows).map { r -> CellCoord(r, bestC) }
         val uncertainRatio = uncertainRatioOf(board, coords)
-        val readiness = (colScores[bestC] * 5.0).toInt().coerceIn(0, 100)
+        val rawGainReadiness = ((colScores[bestC] + bestCombined.coerceAtLeast(0.0)) * 3.2).toInt()
+        val readiness = rawGainReadiness.coerceIn(0, 100)
         val qMark = if (uncertainRatio >= 0.30f) "?" else ""
         return BoosterTargetRecommendation(
             boosterId = id,
@@ -417,8 +430,8 @@ object BoosterTargetSolver {
             readinessScore = readiness,
             readinessThreshold = threshold,
             isReadyToActivate = readiness >= threshold,
-            shortLabel = "Cobra K${bestC + 1}$qMark".take(20),
-            detailReason = "Kolom K${bestC + 1} paling kaya special/target untuk disalin ke sebelahnya.",
+            shortLabel = "Cobra K${bestC + 1}→K${bestOverwriteCol + 1}$qMark".take(20),
+            detailReason = "Salin kolom K${bestC + 1} timpa kolom K${bestOverwriteCol + 1} untuk net nilai tertinggi.",
             targetCells = coords,
             targetCol = bestC,
             uncertainTargetRatio = uncertainRatio,
@@ -643,8 +656,9 @@ object BoosterTargetSolver {
                 }
             }
         }
+        val simEst = simulateClearImpact(board, bestWindow, params, strategy)
         val uncertainRatio = uncertainRatioOf(board, bestWindow)
-        val readiness = (bestScore * 4.5 + countCombinableSpecials(board) * 6).toInt().coerceIn(0, 100)
+        val readiness = (bestScore * 4.2 + simEst * 0.5 + countCombinableSpecials(board) * 6).toInt().coerceIn(0, 100)
         val qMark = if (uncertainRatio >= 0.30f) "?" else ""
         return BoosterTargetRecommendation(
             boosterId = id,
@@ -654,13 +668,14 @@ object BoosterTargetSolver {
             readinessThreshold = threshold,
             isReadyToActivate = readiness >= threshold,
             shortLabel = "$shortName (${bestR + 1},${bestC + 1})$qMark".take(20),
-            detailReason = "Kluster padat sekitar (${bestR + 1},${bestC + 1}) • ${profile.strategyNote}",
+            detailReason = "Kluster padat sekitar (${bestR + 1},${bestC + 1}) (~${simEst} pts) • ${profile.strategyNote}",
             targetCells = listOf(CellCoord(bestR, bestC)),
             targetRow = bestR,
             targetCol = bestC,
             uncertainTargetRatio = uncertainRatio,
             isEstimated = true,
-            rawScore = bestScore
+            simulatedPointsEstimate = simEst,
+            rawScore = bestScore + simEst * 0.2
         )
     }
 
@@ -776,5 +791,119 @@ object BoosterTargetSolver {
             }
         }
         return uncertain.toFloat() / coords.size.toFloat()
+    }
+
+    /**
+     * Lightweight real-physics booster impact estimator: expands any hit specials via BFS,
+     * drops surviving tiles under normal/anti-gravity, and awards guaranteed post-drop cascades.
+     */
+    internal fun simulateClearImpact(
+        board: BoardState,
+        targetCoords: Collection<CellCoord>,
+        params: EventParameters,
+        strategy: StrategyProfile
+    ): Int {
+        if (targetCoords.isEmpty()) return 0
+        val cleared = HashSet<CellCoord>(targetCoords.size * 2)
+        val queue = ArrayDeque<CellCoord>()
+        for (c in targetCoords) {
+            if (board.inBounds(c.row, c.col) && cleared.add(c)) queue.add(c)
+        }
+        var points = 0.0
+        var lightningHits = 0
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            val cell = board.cellAt(cur)
+            if (cell is CellContent.SpecialPiece && !cell.blocker.isImmovable) {
+                when (cell.type) {
+                    SpecialType.ARROW_H -> {
+                        for (cc in 0 until board.cols) {
+                            val tc = CellCoord(cur.row, cc)
+                            if (cleared.add(tc)) queue.add(tc)
+                        }
+                    }
+                    SpecialType.ARROW_V -> {
+                        for (rr in 0 until board.rows) {
+                            val tc = CellCoord(rr, cur.col)
+                            if (cleared.add(tc)) queue.add(tc)
+                        }
+                    }
+                    SpecialType.BOMB -> {
+                        for (rr in (cur.row - 1)..(cur.row + 1)) {
+                            for (cc in (cur.col - 1)..(cur.col + 1)) {
+                                if (board.inBounds(rr, cc)) {
+                                    val tc = CellCoord(rr, cc)
+                                    if (cleared.add(tc)) queue.add(tc)
+                                }
+                            }
+                        }
+                    }
+                    SpecialType.CROSSHAIR, SpecialType.ZAPPER -> {
+                        for (cc in 0 until board.cols) {
+                            val tc = CellCoord(cur.row, cc)
+                            if (cleared.add(tc)) queue.add(tc)
+                        }
+                        for (rr in 0 until board.rows) {
+                            val tc = CellCoord(rr, cur.col)
+                            if (cleared.add(tc)) queue.add(tc)
+                        }
+                    }
+                    SpecialType.LIGHTNING -> lightningHits++
+                    else -> Unit
+                }
+            }
+        }
+        for (tc in cleared) {
+            val col = board.colorOf(tc)
+            val mult = (params.columnMultipliers[tc.col] ?: 1f) * params.activeMushroomMultiplier.coerceAtLeast(1f)
+            points += if (col != null) params.scoreValueFor(col).toDouble() * mult else 2.0 * mult
+        }
+        points += lightningHits * 11.0
+
+        // Drop remaining cells and detect guaranteed wave-1 cascade matches (unknown refills stay Unknown)
+        val afterCells = MutableList<CellContent>(board.rows * board.cols) { CellContent.Empty }
+        for (c in 0 until board.cols) {
+            if (!strategy.antiGravity) {
+                var writeR = board.rows - 1
+                for (r in board.rows - 1 downTo 0) {
+                    val coord = CellCoord(r, c)
+                    val cell = board.cellAt(r, c)
+                    if (coord !in cleared && cell != CellContent.Empty) {
+                        afterCells[board.indexOf(writeR, c)] = cell
+                        writeR--
+                    }
+                }
+                while (writeR >= 0) {
+                    afterCells[board.indexOf(writeR, c)] = CellContent.Unknown
+                    writeR--
+                }
+            } else {
+                var writeR = 0
+                for (r in 0 until board.rows) {
+                    val coord = CellCoord(r, c)
+                    val cell = board.cellAt(r, c)
+                    if (coord !in cleared && cell != CellContent.Empty) {
+                        afterCells[board.indexOf(writeR, c)] = cell
+                        writeR++
+                    }
+                }
+                while (writeR < board.rows) {
+                    afterCells[board.indexOf(writeR, c)] = CellContent.Unknown
+                    writeR++
+                }
+            }
+        }
+        val droppedBoard = board.copy(cells = afterCells)
+        val postMatches = MatchDetector.detect(
+            board = droppedBoard,
+            squareMatchEnabled = strategy.squareMatchEnabled,
+            extraMoveMinMatch = strategy.extraMoveMinMatch,
+            merge2Enabled = strategy.merge2Enabled
+        )
+        for (g in postMatches) {
+            points += g.cells.size * (params.scoreValueFor(g.color) + 0.5)
+            if (g.grantsExtraMove) points += 8.0
+        }
+        return kotlin.math.round(points).toInt().coerceAtLeast(0)
     }
 }

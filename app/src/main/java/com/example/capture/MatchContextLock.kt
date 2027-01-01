@@ -213,8 +213,7 @@ class MatchContextLockController(
                     // Allow upgrade from lower confidence -> CONFIDENT if same or not already locked by lobby
                     !hasLobbySnapshot &&
                         !prevHadConfidentMode &&
-                        rawModeClass.status == ModeConfidenceStatus.CONFIDENT &&
-                        rawModeClass.mode != GameMode.PVP_DAILY -> true
+                        rawModeClass.status == ModeConfidenceStatus.CONFIDENT -> true
                     rawModeClass.officialModeId == state.lockedOfficialModeId -> true
                     else -> false
                 }

@@ -105,13 +105,7 @@ class BoardStabilityTracker {
         } else {
             1
         }
-        val isConsistent = !profileFlipped && (
-            sig == lastStructuralSignature ||
-                (prevBoard != null &&
-                    !isLikelySwap &&
-                    unknownJump < BoardStabilityThresholds.MAX_SHIMMER_UNKNOWN_JUMP &&
-                    structuralDiff <= shimmerTol)
-            )
+        val isConsistent = !profileFlipped && sig == lastStructuralSignature
 
         if (profileFlipped) {
             stableStreak = 0

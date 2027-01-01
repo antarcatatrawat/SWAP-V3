@@ -89,6 +89,12 @@ class MainActivity : ComponentActivity() {
         if (uri != null) viewModel.importCalibrationFromUri(uri)
     }
 
+    private val exportDatasetLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportDatasetToUri(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -115,6 +121,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onImportJson = {
                         importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
+                    onExportDataset = {
+                        exportDatasetLauncher.launch("match_masters_local_dataset.json")
                     },
                     onMoveToGame = { moveTaskToGameOrBackground() },
                     viewModel = viewModel

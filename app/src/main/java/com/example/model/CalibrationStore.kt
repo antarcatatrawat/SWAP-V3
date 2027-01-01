@@ -55,7 +55,10 @@ data class CalibrationSnapshot(
     val autoTrackRoiEnabled: Boolean = true,
     val roiProfiles: Map<String, NormalizedRoi> = emptyMap(),
     val lastSetupSnapshot: LastSetupSnapshot? = null,
-    val quickPresets: List<QuickPreset> = QuickPreset.defaultTemplates
+    val quickPresets: List<QuickPreset> = QuickPreset.defaultTemplates,
+    val manualCorrectedNormal: Set<PieceColor> = emptySet(),
+    val manualCorrectedAssist: Set<PieceColor> = emptySet(),
+    val optInLocalDatasetLogging: Boolean = false
 ) {
     fun roiForProfile(profileKey: String): NormalizedRoi =
         roiProfiles[profileKey]?.takeIf { it.isValid() }?.clamped() ?: roiPortrait.clamped()
@@ -109,7 +112,10 @@ object CalibrationJsonCodec {
         append("\"inventory\":").append(encodeInventory(data.inventory)).append(',')
         append("\"killSwitch\":").append(encodeKillSwitch(data.killSwitch)).append(',')
         append("\"lastSetup\":").append(encodeLastSetup(data.lastSetupSnapshot)).append(',')
-        append("\"quickPresets\":").append(encodeQuickPresets(data.quickPresets))
+        append("\"quickPresets\":").append(encodeQuickPresets(data.quickPresets)).append(',')
+        append("\"manualNormal\":").append(encodeStringSet(data.manualCorrectedNormal.map { it.name }.toSet())).append(',')
+        append("\"manualAssist\":").append(encodeStringSet(data.manualCorrectedAssist.map { it.name }.toSet())).append(',')
+        append("\"optInDatasetLog\":").append(data.optInLocalDatasetLogging)
         append('}')
     }
 
@@ -357,7 +363,14 @@ object CalibrationJsonCodec {
             autoTrackRoiEnabled = (parsed["autoTrackRoi"] as? Boolean) ?: true,
             roiProfiles = decodeRoiProfiles(parsed["roiProfiles"] as? Map<String, Any?>),
             lastSetupSnapshot = decodeLastSetup(parsed["lastSetup"] as? Map<String, Any?>),
-            quickPresets = decodeQuickPresets(parsed["quickPresets"] as? List<Any?>)
+            quickPresets = decodeQuickPresets(parsed["quickPresets"] as? List<Any?>),
+            manualCorrectedNormal = decodeStringSet(parsed["manualNormal"]).mapNotNull { n ->
+                PieceColor.entries.firstOrNull { it.name == n }
+            }.toSet(),
+            manualCorrectedAssist = decodeStringSet(parsed["manualAssist"]).mapNotNull { n ->
+                PieceColor.entries.firstOrNull { it.name == n }
+            }.toSet(),
+            optInLocalDatasetLogging = (parsed["optInDatasetLog"] as? Boolean) ?: false
         )
     }.getOrNull()
 
@@ -661,9 +674,15 @@ class CalibrationStore(context: Context) {
 
     fun resetProfile(profile: ColorProfileKind): CalibrationSnapshot = update { cur ->
         if (profile == ColorProfileKind.ASSIST) {
-            cur.copy(assistPrototypes = HsvClassifier.DEFAULT_ASSIST_PROTOTYPES)
+            cur.copy(
+                assistPrototypes = HsvClassifier.DEFAULT_ASSIST_PROTOTYPES,
+                manualCorrectedAssist = emptySet()
+            )
         } else {
-            cur.copy(normalPrototypes = HsvClassifier.DEFAULT_NORMAL_PROTOTYPES)
+            cur.copy(
+                normalPrototypes = HsvClassifier.DEFAULT_NORMAL_PROTOTYPES,
+                manualCorrectedNormal = emptySet()
+            )
         }
     }
 

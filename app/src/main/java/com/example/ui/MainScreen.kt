@@ -81,6 +81,7 @@ fun MainScreen(
     onPickScreenshot: () -> Unit,
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
+    onExportDataset: () -> Unit = {},
     onMoveToGame: () -> Unit,
     viewModel: SoloAdvisorViewModel
 ) {
@@ -257,6 +258,7 @@ fun MainScreen(
                                 onRequestNotificationPermission = onRequestNotificationPermission,
                                 onExportJson = onExportJson,
                                 onImportJson = onImportJson,
+                                onExportDataset = onExportDataset,
                                 viewModel = viewModel
                             )
                         }

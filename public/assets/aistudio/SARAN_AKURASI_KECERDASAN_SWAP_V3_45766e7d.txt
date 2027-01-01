@@ -1,0 +1,536 @@
+================================================================================
+SARAN PENINGKATAN AKURASI & KECERDASAN — MATCH MASTERS ADVISOR (SWAP-V3)
+Repository: https://github.com/antarcatatrawat/SWAP-V3.git
+Commit Diaudit: fea3413 (fix(capture): improve foreground retry and preserve captured bounds)
+Tanggal Audit: 1 Januari 2027
+Sifat Aplikasi: Offline & baca-saja (tanpa INTERNET, ACCESS_NETWORK_STATE, AccessibilityService)
+================================================================================
+
+DAFTAR ISI
+1. Ringkasan Eksekutif & Fondasi yang Sudah Kuat
+2. Bug Kritis & Blind Spot Lapisan Engine
+3. Bug Kritis & Blind Spot Lapisan Vision & Capture
+4. Peningkatan Arsitektur Kecerdasan Engine (Level Tertinggi)
+5. Peningkatan Arsitektur Akurasi Vision & Capture (Level Tertinggi)
+6. Benchmark, Kalibrasi & Pengujian Objektif
+7. Roadmap Eksekusi Bertahap (Prioritas Tinggi -> Lanjut)
+
+
+================================================================================
+1. RINGKASAN EKSEKUTIF & FONDASI YANG SUDAH KUAT
+================================================================================
+
+Fondasi SWAP-V3 sudah matang dan tidak perlu dibangun ulang:
+
+[Engine]
+- MatchDetector.kt:150-243 — Graf keterhubungan internal per bentuk (shape-internal
+  adjacency), mencegah dua run paralel yang bersentuhan tepi bergabung jadi BOMB palsu.
+- MatchDetector.kt:399-480, 517-549 — Pre-scan O(1) tanpa alokasi untuk memprioritaskan
+  combo, 5-match, T/L, 2x2 square, 4-match, dan double match sebelum simulasi penuh.
+- RecommendationEngineV2.kt:83-136, 214-230, 515-549 — Pemisahan cache simulasi fisik
+  (FNV-1a boardSig + confidenceSig + physicalModifierHash + pvpKeepsTurnBaseline) dari
+  penilaian ulang konteks HUD (LRU 64 entri + deadBoardCache 16 entri).
+- MonteCarloRefill.kt:213-218, 359-388 — Common Random Numbers (CRN) berbasis SplitMix64
+  per koordinat (boardSig, sampleIdx, wave, col, slot).
+- RecommendationEngineV2.kt:152-173, 389-508 — Successive halving MC + logika giliran
+  PvP 2 langkah (movesRemaining >= 2 vs 1) + telemetri depthReached/earlyExit.
+- CascadeSimulator.kt:367-404, 1069-1153 — Propagasi rantai special dengan visited guard,
+  arah Anti-Gravity (termasuk drillin_down), BLOW_EM_UP post-gravity spawn tracking,
+  checkpoint cap Score Rally, dan pemadatan segmen blocker immovable.
+- Katalog lengkap 40 booster (BoosterStrategyRegistry.kt) & 31 modifier (ModifierRegistry.kt),
+  histeresis anti-flicker 10% (BoosterTargetSolver.kt), dan bobot EV kontinu
+  (TIER_SCORE_WEIGHT = 4.0) dengan bobot defisit keyakinan berbasis peran sel.
+
+[Vision & Capture]
+- AutoBoardCalibrator.kt:103-292 — Kalibrasi lattice celah gelap periodik, penggabungan
+  bezel ganda, pengukuran profil vertikal di dalam [bTop, bBot], fallback kepadatan.
+- BoardSampler.kt:141-155, 191-197, 249-292 — Sampling cincin luar + patch tengah untuk
+  menghindari simbol Color-Blind Assist, serta eksklusi marker overlay dan bar kontrol.
+- HsvClassifier.kt:106-272 & OnlineCalibrator.kt:14-137 — HSV + CIE Lab Delta-E76,
+  white-balance terbatas, isolasi profil NORMAL vs ASSIST.
+- SpecialDetector.kt:16-89 & TileClassifier.kt:332-360 — Arsitektur pluggable
+  TileClassifier, prioritas CROSSHAIR/LIGHTNING di atas BOMB, frozen mode-gated.
+- LiveCaptureFrameProcessor.kt:33-75, 541-585, 631-658, 697-714 — Gerbang keras giliran
+  lawan / layar non-game / L=0 + rollback atomik AutoLoopController.Memento.
+- Multi-stage temporal guards: RoiTracker, PipStabilityTracker, BoosterStabilityTracker,
+  PerkStabilityTracker, HudOcrParser, dan MatchContextLock (provisional -> hard lock).
+
+
+================================================================================
+2. BUG KRITIS & BLIND SPOT LAPISAN ENGINE
+================================================================================
+
+[A. Bug Kritis — Perbaiki Segera]
+
+2.1 Preset DEEP diam-diam terpotong ke batas ThermalLevel.NORMAL
+- Lokasi: GameContext.kt:141-156 & RecommendationEngineV2.kt:208-211
+- Masalah: DEEP mendefinisikan budgetMs=720, mcR1=12, mcR2=32, finalists=5, sedangkan
+  ThermalLevel.NORMAL mendefinisikan budgetMs=480, mcR1=8, mcR2=20, finalists=4.
+  Karena memakai minOf(activePreset.*, thermalLevel.*), preset DEEP tidak pernah bisa
+  melebihi 480 ms / 8 R1 / 20 R2 / 4 finalis bahkan ketika perangkat dingin.
+- Saran: Pisahkan ThermalLevel menjadi pengali/faktor budget (misal 1.0, 0.75, 0.55, 0.0),
+  bukan minOf kaku terhadap angka absolut NORMAL.
+
+2.2 RefillSessionTracker mempelajari distribusi warna yang bias
+- Lokasi: MonteCarloRefill.kt:110-118 & LiveCaptureFrameProcessor.kt:600-603
+- Masalah:
+  a) Hanya menghitung delta positif per kolom (curCounts - prevCounts > 0). Saat pemain
+     menghapus 3 Blue lalu refill memunculkan 2 Blue + 1 Green, delta(Blue) = -1 dibuang
+     dan delta(Green) = +1 dicatat. Warna yang sering di-match (terutama filler/energy)
+     selalu di-undercount.
+  b) sessionKey = "${hudPass.effectiveMode.name}:${decision.profileToUse.name}" tidak
+     menyertakan selectedOfficialModeId dan activeModifiers, sehingga distribusi bocor
+     lintas Daily Mode/palet (misal 5/6/7 warna, Gimme Greens) di dalam PVP_DAILY.
+- Saran: Gunakan estimasi refill berbasis transisi (hitung warna yang benar-benar masuk
+  di tepi kolom hasil clear), sertakan mode resmi + modifier + ukuran palet pada
+  sessionKey, dan naikkan ambang sampel efektif sebelum mengalahkan prior seragam.
+
+2.3 Special frozen/locked meledak dua kali di CascadeSimulator
+- Lokasi: CascadeSimulator.kt:383 vs 421-456
+- Masalah: Baris 383 memicu special hanya dengan cek !cell.blocker.covered tanpa cek
+  frozen/locked. Lalu baris 421-456 menghapus sel tersebut dari allToClear dan
+  membiarkannya tetap hidup di papan (hanya thawed/unlocked). Satu ledakan yang mengenai
+  Bomb/Arrow beku atau terkunci membuatnya meledak langsung SEKALIGUS tetap bisa meledak
+  lagi di gelombang berikutnya.
+  Blok when yang sama juga hanya memproses satu lapis blocker per gelombang bila satu sel
+  memiliki lebih dari satu blocker (misal frozen + counter).
+- Saran: Jangan memicu special yang masih frozen/locked (verifikasi aturan resmi game),
+  atau pastikan bila terpicu langsung dikonsumsi; tangani pengurangan multi-layer blocker.
+
+2.4 Logika Queen Cobra terbalik
+- Lokasi: BoosterTargetSolver.kt:399-407 & PerkTacticalAdvisor.kt:365-389
+- Masalah: BoosterTargetSolver menambahkan +maxOf(colScores[c-1], colScores[c+1]) * 0.15
+  pada kolom sumber c. Karena Queen Cobra menyalin kolom c MENIMPA kolom tetangga,
+  memberi bonus tetangga skor tinggi justru mendorong penghancuran kolom bagus.
+  findBestCobraColumn di PerkTacticalAdvisor juga mengabaikan kolom yang akan tertimpa.
+- Saran: Nilai tiap pasangan (sumber c, target tetangga t) sebagai nilai salinan kolom c
+  dikurangi nilai kolom t yang tertimpa (dan lebih baik lagi: simulasikan hasil papan).
+
+2.5 Mismatch skala MC vs deterministik & metrik MC yang terbuang
+- Lokasi: RecommendationEngineV2.kt:663, 886, 1044-1054, 1075 & MonteCarloRefill.kt:135-138, 301, 314-315
+- Masalah:
+  a) Poin gelombang pasti diberi bobot directPointWeight = 1.6, sedangkan delta MC
+     (mc.pointsMean - refPts).coerceIn(-40.0, 120.0) diberi bobot 0.9 (~1.78x diskon).
+  b) mc.pointsMean mengabaikan bobot destroyedPieceWeight, cascadeBonusWeight,
+     specialCreatedWeight, extraMoveWeight, boosterChargeWeight, mushroomWeight, dan
+     bonus modifier di gelombang 2..8.
+  c) mc.specialChainMean, mc.extraMoveChainEv, dan mc.chainDepthMean dihitung tetapi tidak
+     pernah dimasukkan ke fungsi utilitas (hanya chainDepthP90 dipakai untuk teks alasan).
+  d) Beam 2-ply deterministik memakai faktor 0.35 sedangkan MC 2-ply memakai 0.45, lalu
+     scoreWithContext mengambil maxOf(cand.beam2PlyBonus, mc?.beam2PlyEv ?: 0.0). Dengan
+     mcBeamR1Samples=2, maxOf menimbulkan bias seleksi ke atas bagi kandidat yang diuji MC.
+- Saran: Satukan fungsi utilitas untuk gelombang pasti & MC; masukkan specialChainMean
+  dan extraMoveChainEv; ganti maxOf menjadi Bayesian shrinkage berbasis jumlah sampel.
+
+2.6 Pruning comparator tidak selaras dengan skor final
+- Lokasi: RecommendationEngineV2.kt:400, 558-567, 1257-1307, 1323
+- Masalah: searchComparator dan baseComparator tidak memuat pvpDenialPenalty,
+  mc.opponentExpectimaxPenalty, modAdj (Vertical Rush, Floor Is Lava, Vegas Views,
+  Lights Up), loadoutAdj (breakpoint charge booster, readinessDelta), dan
+  extraMoveUrgencyDelta. Kandidat kuat berbasis konteks bisa terpotong sebelum tahap final.
+  Selain itu marginDelta / label "Dominan" membandingkan utilityScore mentah tanpa
+  priorityTier * TIER_SCORE_WEIGHT dan uncertainInputPenalty yang dipakai finalComparator.
+- Saran: Satukan istilah konteks yang sudah tersedia ke comparator pruning dan perhitungan
+  marginDelta agar ranking & label konsisten.
+
+2.7 Mutasi & flag mode yang belum diimplementasikan
+- Lokasi: GameContext.kt:93, 100 & StrategyProfileResolver.kt:44, 48-51, 54, 58
+- Masalah: PermanentMutation.BOMBS_ON_REFILL (muncul di UI OverlayControlView.kt:709) dan
+  COLOR_SPAWN_SPECIAL tidak punya implementasi engine. Flag fireworksFestivalEnabled,
+  bullseyeBashEnabled, gemGrabEnabled, tapOrSwapEnabled, dan mightyMushroomsColorVariance
+  juga dihitung tetapi belum dibaca oleh engine.
+
+[B. Edge Case MatchDetector.kt]
+- analyzeSwapLocal (563-590): Hanya mengecek perpotongan h>=3 && v>=3 di titik endpoint
+  swap (a dan b); T/L/cross yang pusat perpotongannya 1-2 sel di luar endpoint salah
+  diklasifikasi sebagai Match-3 biasa sehingga rawan terpotong maxCheck.
+- Prioritas square + H + V (215-222): Cabang BOMB dieksekusi sebelum CROSSHAIR, bertentangan
+  dengan pickHigherSpecial (CROSSHAIR=4 > BOMB=3 di baris 644-645).
+- comboPriorityScore (653-668): Memberi CRYSTAL skor tinggi (138-165) walau modifier
+  COLOR_CRYSTALS nonaktif, sementara CROSSHAIR/FIREWORK jatuh ke skor default 105.
+- enumeratePrioritizedSwapShapes (541-547): Tie-break selalu top-down tanpa melihat
+  antiGravity.
+- Ketidakselarasan ZAPPER: BoardModels.kt:71-73 isCombinableSpecial=false, sedangkan
+  CascadeSimulator.kt:803 memperlakukannya seperti CROSSHAIR.
+- Blocker locked tidak bisa dibuka oleh match bersebelahan dan tidak bisa match di tempat
+  (MatchDetector.kt:269-273, CascadeSimulator.kt:349) — verifikasi terhadap aturan resmi.
+
+[C. Kesenjangan Fisika CascadeSimulator.kt]
+- FIREWORK + LIGHTNING mismatch besar: fallback deterministik (584) memakai
+  nonEmptyCleared + 15, sedangkan mode MC (977-984) meledakkan 4 bomb 3x3 acak (~25-32 sel).
+- COLOR_CRYSTALS + LIGHTNING (928-931): Memanggil expandSingleSpecial(LIGHTNING) untuk
+  SETIAP tile warna crystal (bisa mencapai 8x13 = 104 sambaran).
+- Sampling target acak bisa menimpa diri sendiri/sel yang sudah hancur
+  (798-800, 887, 898, 961, 972, 979, 989).
+- Lightning deterministik (570-630) tidak memicu rantai bomb/arrow/mushroom/blocker dan
+  avgVal (603-612) mengabaikan vegasMult, lightsMult, LEAF, CHEST, dan hit blocker.
+- chargeBlueLower dibatasi ke firstWave (200, 561-567) walau gelombang 2 pasti tanpa Unknown.
+- COLOR_CRUSH (296) hardcode RED/BLUE, mengabaikan strategy.effectiveFillerColors.
+- Pemotongan pecahan per gelombang (635): totalPoints += wavePoints.toInt() membuang 0.5
+  pada gelombang ganjil Lights Up (1.5x).
+- Tidak ada kredit penurunan parsial untuk CHEST (640-645, 670-682) sebelum menyentuh tepi.
+- Tidak ada sliding diagonal di bawah blocker immovable (1102-1109, 1142-1149).
+- BANDIT, HEART, SKULL, CANDY, ZAPPER belum punya fisika unik; MUSHROOM belum tumbuh
+  lintas gelombang.
+- Asimetri Red PvP (RecommendationEngineV2.kt:895 vs 704-708): pemain dipenalti Red hanya
+  saat redAlertActive, sedangkan computeOpponentDangerScore menghitung Red lawan selalu.
+
+[D. Variansi Statistik MonteCarloRefill.kt]
+- Jumlah sampel BALANCED (n=8 R1, n=20 R2) dan FLASH (0) sangat kecil: pada n=8,
+  standard error Bernoulli deadBoardRisk adalah +-17.7%, dan P90 praktis hanya 1 sampel.
+- Belum ada antithetic/stratified variates maupun early stopping berbasis confidence bound.
+- Ply ke-2 di dalam MC bersifat deterministik (maxCascadeDepth=2) dan memilih 4-6 kandidat
+  hanya berdasarkan prioritas bentuk lokal (mengabaikan multiplier, Rainbow, Hot Color,
+  Gimme Greens, Yummy Yellows, breakpoint booster, dan Red Alert).
+- Target acak Lightning/Firework memakai Random(seed).shuffled() berurutan sehingga
+  kurang terkorelasi antar-kandidat dibandingkan refill SplitMix64 berbasis koordinat.
+
+[E. BoosterTargetSolver, TimingAdvisor, PerkTacticalAdvisor, ModifierRegistry, PairRecommender]
+- BoosterTargetSolver tidak menjalankan simulasi (murni penjumlahan statis):
+  - solveSpecialCopy (555-608) mengabaikan ketetanggaan, blocker, warna, dan multiplier.
+  - solveBestColor (429-530) mengabaikan columnMultipliers, Vegas, Lights Up, Lava, frozen.
+  - solveAreaCluster (610-665) memakai satu jendela 3x3 untuk 12 booster berbeda bentuk.
+  - computeReadinessScore (133-156) mengembalikan 0.0 untuk beberapa booster;
+    countCombinableSpecials (742) mengecualikan MUSHROOM/ZAPPER.
+- TimingAdvisor (140-155, 222-240): Selalu menahan booster bila extraMoveCount > 0 atau
+  menciptakan special tanpa membandingkan EV(booster->swap) vs EV(swap->booster); memakai
+  batas deterministik chargeBlueLower..Upper alih-alih P(charge >= sisa) dari MC.
+- PerkTacticalAdvisor: findHammerUnblockTarget (314-315) tidak cek !isImmovableCell pada
+  tetangga atas/bawah; findTeleportComboPair (285, 294) hanya cek jarak 2 dan gagal jika
+  salah satu titik tetap movable; detonator (106) ikut menghitung special covered/frozen;
+  remove_cross (353) memakai skor lokal terpisah tanpa multiplier/Lava/Vegas/Red Alert.
+- ModifierRegistry: VERTICAL_RUSH (212-220) dan VEGAS_VIEWS (239) hanya memeriksa wave 1;
+  MATCH_AND_HATCH (225-229) flat +18 tanpa simulasi spawn; penalti timer kontinu (326-330)
+  memakai cliff keras di <=12 detik alih-alih rasio EV / animationSeconds.
+- PairRecommender: Belum mencakup sinergi mini_bandit dan belum memperhitungkan
+  antiGravity, squareMatchEnabled, anyMove, lightningStrike, autoExplodeSpecials,
+  sharedEnergyRed, maupun redAlertActive.
+
+
+================================================================================
+3. BUG KRITIS & BLIND SPOT LAPISAN VISION & CAPTURE
+================================================================================
+
+[A. Akurasi Board / Warna / Special / Blocker]
+
+3.1 Blocker covered adalah dead code (tidak pernah sampai ke papan)
+- Lokasi: TileClassifier.kt:287-295 vs BoardSampler.kt:323-349
+- Masalah: TemplateEdgeTileClassifier mengisi isCovered=true hanya saat baseColor == null.
+  Namun BoardSampler baris 348 langsung mengembalikan CellContent.Unknown tanpa blocker
+  ketika special.type == null && agreedColor == null.
+
+3.2 Delapan dari 15 SpecialType belum bisa dideteksi
+- Lokasi: BoardModels.kt:54-69 vs TileClassifier.kt:332-359
+- Terdeteksi (7): MUSHROOM, CROSSHAIR, LIGHTNING, BOMB, CRYSTAL, ARROW_H, ARROW_V.
+- Belum terdeteksi (8): LEAF, BANDIT, FIREWORK, ZAPPER, HEART, SKULL, CHEST, CANDY
+  (rawan salah terbaca sebagai tile biasa atau tertukar dengan BOMB/LIGHTNING/CROSSHAIR).
+
+3.3 Blind spot & false positive blocker
+- Lokasi: TileClassifier.kt:177-190, 275-302
+- counter selalu null (belum ada pembacaan angka).
+- frozen (177-182) memeriksa tepi cyan/frost tanpa mengurangi warna alami tile BLUE/WHITE.
+- locked (185-190, 275-284) memeriksa piksel gelap pada silang tipis sehingga tepi gelap
+  BOMB/CROSSHAIR dapat memicu false positive atau blockerUncertain (penalti 0.85x).
+
+3.4 Confidence special hardcoded mengalahkan pembobotan ketidakpastian engine
+- Lokasi: TileClassifier.kt:333-358, BoardSampler.kt:323-330, BoardModels.kt:94-99
+- Special mengembalikan konstanta 0.74..0.80 (selalu di atas ambang 0.72f).
+- ARROW_H/V dengan edgePenalty turun dari 0.76 ke 0.64, di bawah cutoff 0.72f sehingga
+  diam-diam turun kasta jadi warna biasa.
+- CellContent.SpecialPiece belum memiliki uncertainKind atau secondMargin.
+
+3.5 Bug gradien & hard-reject warna WHITE di TileClassifier
+- Lokasi: TileClassifier.kt:141-156, 322, 349, 354
+- Cabang if (147-150) dan else if (151-154) menjalankan kode identik (mencampur sumbu X/Y).
+- ARROW_H/ARROW_V/MUSHROOM menolak baseColor == WHITE.
+- Oklusi parsial (20%-45%) masih bisa lolos hasAxes dengan distribusi kiri/kanan timpang.
+
+3.6 Bias sampling & kecerahan di BoardSampler.kt
+- borderLumaCount < 120 (198) berjalan row-major sehingga hanya mengukur ~1-2 baris atas.
+- brightnessScale (220-227) berupa tangga diskrit (1.10 / 1.00 / 0.95) di 0.30 dan 0.78.
+- step sampling (184) cukup jarang (~40-50 piksel cincin); dead band 0.32..0.45 tak dipakai.
+- Saat cincin dan patch tengah tidak sepakat (279-286), selalu memenangkan ring.color
+  meski patch.confidence lebih tinggi.
+
+3.7 Kelemahan model warna & adaptasi di HsvClassifier.kt
+- estimateWhiteBalanceLabShift (147-185) mencampurkan ubin WHITE asli & kilau spekular ke
+  dalam estimasi tint layar pada papan 7 warna.
+- adaptLabPrototypes (191-272) memodifikasi centers in-place (bergantung urutan) tanpa EMA
+  lintas frame sehingga prototipe bergoyang saat komposisi papan berubah.
+- Menggunakan deltaE76 alih-alih CIEDE2000; mengabaikan jarak antar-warna yang tidak seragam
+  (RED/ORANGE/YELLOW rapat vs GREEN/BLUE lebar).
+- Cliff keras pada neutralPenalty (s < 0.16f) dan ambang margin (0.16f).
+- chooseProfileForSamples (362-385) memanggil classify tanpa brightnessScale, wbShiftLab,
+  maupun labPrototypes dan tanpa penalti palette collapse.
+- medianHsv (448-471) menghitung median marginal (H, S, V terpisah) yang dapat membentuk
+  triplet HSV palsu saat terdapat pantulan cahaya.
+
+3.8 Bias konfirmasi & risiko tabrakan di OnlineCalibrator.kt
+- learnFromStableFrame (50-77) memproses HSV mentah (belum terkoreksi white-balance),
+  sehingga tint sementara (night-light) bisa terserap permanen ke prototipe.
+- Tidak digerbangi perubahan boardSignature (LiveCaptureFrameProcessor.kt:588-599), jadi
+  terus melatih ulang pada papan yang sama tiap kali angka timer berubah.
+- Hasil belajar tidak dipersist ke CalibrationStore (hanya koreksi manual yang disimpan),
+  dan manualCorrectedNormal/Assist hilang saat aplikasi restart.
+- Guard tabrakan warna (111-116) membandingkan ke anchorMap statis, bukan targetMap aktif
+  (RED dan ORANGE bisa saling bergeser mendekat/melewati batas).
+- circularMeanHsv (152-167) belum memakai outlier trimming atau bobot saturasi.
+
+[B. Kalibrasi ROI & Deteksi Grid]
+
+3.9 Grid 6x6 terpotong & ketergantungan chicken-and-egg
+- Lokasi: AutoBoardCalibrator.kt:58, 278 & LiveCaptureFrameProcessor.kt:283, 304
+- coerceIn(7, 9) bertentangan dengan RoiTracker.MIN_GRID_DIM = 6.
+- allowGridEstimation = false memaksa dimensi 7 kecuali banner SUPER_SIZED sudah terbaca,
+  sehingga papan 6x6, 8x8, 9x9, atau persegi panjang tidak bisa deteksi diri dari geometri.
+
+3.10 Rantai lattice rapuh & masker overlay kurang lengkap
+- Lokasi: AutoBoardCalibrator.kt:140, 145, 166, 204, 332 & LiveCaptureFrameProcessor.kt:307
+- Putus total jika satu baris/kolom tertutup (tidak mentoleransi lompatan ~2 * pitch).
+- Hanya mengandalkan lembah gelap kanal V (rentan pada skin terang/es atau baris merah gelap).
+- Hanya meneruskan controlWindowRect, belum menyertakan markerExcludeRects.
+
+3.11 recalibrateTrigger macet di mode ROI manual
+- Lokasi: LiveCaptureFrameProcessor.kt:204, 243, 275, 286-297
+- Cabang manual tidak pernah menghapus recalibrateTrigger sehingga menonaktifkan
+  canPrePassSkipStatic secara permanen.
+
+[C. HUD, Pip, OCR, Mode, Loadout & Giliran Lawan]
+
+3.12 PipReader.kt
+- autoLocateStrip dan readStrip tidak menerima excludeRects.
+- LiveCaptureHudCoordinator.kt:251-258 langsung menyimpan hasil 1 frame pertama ke
+  CalibrationStore tanpa konfirmasi multi-frame.
+- Hanya memindai area di atas ROI (tidak sesuai KDoc yang menyebut atas + bawah).
+- isCandidateSocketPixel (314-318) hanya mengenali soket kosong bernada hangat/amber.
+- readStrip (198-205) menerima banyak hue sekaligus alih-alih mengunci hue strip terpilih.
+
+3.13 HudVisualScanner.kt
+- Rasio crop portrait hardcoded (47-50, 65-67, 132-160) mudah meleset di tablet, foldable,
+  split-screen, dan layar 21:9.
+- oppTurnVisual (86-101) hanya memeriksa leftBarOverlap < 0.25f tanpa cek sisi kanan atau
+  delta terhadap baseline. Dengan OPPONENT_VISUAL_TIMEOUT_MS = 40_000L
+  (LiveCaptureHudCoordinator.kt:804), satu false positive membekukan saran 40 detik.
+- detectDominantColorSwatch (409) mengunci DEFAULT_NORMAL_PROTOTYPES (mengabaikan ASSIST).
+- scanBoosterChargeBar (356) tidak memaksa kontiguitas kiri-ke-kanan.
+- perk1Available/perk2Available (164-165) hanya cek saturasi/kecerahan; ikon kalem bisa
+  terkunci status "Terpakai" permanen setelah 5 frame.
+
+3.14 HudOcrReader.kt & HudOcrParser.kt
+- Crop resolusi penuh tanpa preprocessing kontras/unsharp mask untuk font game berwarna.
+- isCropBoxExcluded (289-299, 371-381) hanya cek pusat blok (string panjang yang terpotong
+  sebagian bisa lolos sebagai digit salah); confidence & tinggi font elemen dibuang.
+- Teks tray bawah non-PvP ikut masuk textParts (179) dan bisa bocor ke fallback skor.
+- Normalisasi karakter hanya O/o/| (kurang l/I->1, S->5, B->8, G->6, Z->2).
+- Memilih chosen[0]/chosen[1] berdasarkan urutan baca, bukan tinggi font; filter
+  it != timerSec && it != moves membuang skor asli yang kebetulan sama dengan timer/moves.
+- standaloneNumberRegex memecah "1 250" menjadi 1 dan 250.
+- HudOcrSmoother (240-266): jendela 3 dengan majority >= 2 mengembalikan null setiap kali
+  skor terus naik ([120, 280, 490]); maxJumpRatio = 3.0 menunda lonjakan combo awal game;
+  timer menahan nilai lama; totalRounds tanpa smoothing; movesHistory tak direset saat pip aktif.
+
+3.15 ModeClassifier.kt, LoadoutDetector.kt & MatchContextLock.kt
+- ModeClassifier:
+  - observedColorCount == 5 langsung memicu FIVE_COLORS meski ada 1 warna langka yang
+    belum terbaca di frame awal.
+  - Substring contains(...) tanpa batas kata memicu false match ("cap" dalam "capture",
+    "safe" dalam "unsafe", "color" dalam "colorful").
+  - "mushrooms" hilang dari DAILY_MODIFIER_OVERLAPS (173-183).
+  - Normalisasi hudScore = score / maxWeight bisa memberi 1.0 dari satu petunjuk lemah.
+- LoadoutDetector:
+  - Ambang Levenshtein longgar (52% booster, 64% perk) tanpa stability tracker, tanpa
+    eksklusi silang, dan tanpa pencocokan ikon visual (nama jarang tampil di tengah laga).
+- MatchContextLock:
+  - Baris 214-217 memblokir upgrade menuju GameMode.PVP_DAILY dari lock awal yang lemah.
+  - Mengunci HARD_LOCKED di 3.5 detik walau slot booster/perk masih kosong; overwrite
+    confidence menjadi 95 tanpa melihat skor asli.
+- LiveCaptureHudCoordinator:
+  - OCR hanya berjalan periodik (420/1200ms), belum burst-triggered saat papan berubah.
+  - Mutasi cfg.mode memberi umpan balik ke userFallbackMode.
+  - Kata transien ("COMBO!") bisa menimpa lastBannerText.
+  - hasExtraMoveSignal berasumsi pemain selalu menjalankan saran #1.
+
+[D. Stabilitas Frame & Siklus Hidup]
+
+3.16 BoardStabilityTracker.kt:108-127
+- Saat structuralDiff <= shimmerTol (2) (misal 2 sel berubah non-adjacent atau 2 sel salah
+  klasifikasi), isConsistent tetap true sehingga stableStreak langsung menyentuh 2 dan
+  memancarkan papan baru tanpa menunggu 2 frame identik.
+- Margin 3.0 pada OverlayRecommendationStabilizer tidak berskala terhadap rentang skor mode.
+
+3.17 computeFrameDigestKey (LiveCaptureFrameProcessor.kt:869-975)
+- Kesetaraan piksel persis sensitif terhadap noise encoder 1-LSB/sparkle; belum meng-hash
+  effectiveMode, status, isPaused, dan activeProfile.
+
+3.18 AutoLoopController.kt & Absennya Verifikasi Closed-Loop
+- isScoreDrop (baseline >= 100 && score < baseline/3) berisiko mereset laga aktif akibat
+  2 kali OCR terpotong (1250 -> 250).
+- Pipeline masih open-loop: belum pernah membandingkan preSwapBoard vs postStableBoard
+  terhadap simulasi CascadeSimulator setelah pemain melakukan swap.
+
+
+================================================================================
+4. PENINGKATAN ARSITEKTUR KECERDASAN ENGINE (LEVEL TERTINGGI)
+================================================================================
+
+4.1 Fungsi Objektif & Pencarian yang Terpadu
+- Pisahkan ThermalLevel (pengali budget) dari EngineSpeedPreset.
+- Gunakan satu fungsi evaluasi konsisten berbasis UtilityWeights untuk gelombang pasti
+  maupun gelombang MC; masukkan specialChainMean, extraMoveChainEv, dan chainDepthMean.
+- Terapkan Bayesian shrinkage untuk menggabungkan beam deterministik dan beam MC.
+- Masukkan modAdj, loadoutAdj, extraMoveUrgencyDelta, dan pvpDenialPenalty ke tahap
+  pruning dan perhitungan marginDelta.
+
+4.2 Expectimax / Beam Multi-Langkah Penuh per Giliran
+- Modelkan sisa langkah penuh (2 langkah PvP standar, 3 langkah TRICKY_TRIPLES /
+  TRIPLE_SPRINT) sebagai pohon: Max -> Chance (refill) -> Max -> Opponent.
+- Pasang transposition table berbasis structuralSignature() agar permutasi urutan swap
+  (A->B vs B->A) tidak dihitung dua kali.
+- Bangun model lawan terparametrisasi: booster charge lawan, Red Alert, dan objektif mode
+  (Best Turn Wins = skor maksimum 1 giliran; Knockout = lethal/HP threshold; PvP Standar
+  = EV_kita - EV_lawan).
+
+4.3 Monte Carlo Variansi Rendah & Alokasi Adaptif
+- Pertahankan CRN SplitMix64 dan perluas agar target acak LIGHTNING/FIREWORK juga berbasis
+  kunci koordinat.
+- Tambahkan antithetic / stratified sampling pada gelombang refill pertama agar SE jauh
+  lebih rapat pada jumlah sampel sedang (n=16..32).
+- Ganti fixed halving (8 -> 20) dengan UCB/LCB racing: berhenti dini saat kandidat #1
+  unggul signifikan secara statistik, alihkan sisa budget ke kandidat yang skornya ketat.
+- Keluarkan probabilitas terkalibrasi untuk TimingAdvisor & mode timer:
+  P(charge >= sisa), P(poin >= checkpointGap), dan EV / detik_animasi.
+
+4.4 RefillSessionTracker Bebas Bias (Transition-Aware)
+- Deteksi swap aktual antara prevStableBoard dan postStableBoard, sejajarkan segmen sel
+  yang tidak berubah, lalu hitung HANYA tile baru yang muncul di tepi kolom hasil clear.
+- Keying per (officialModeId, activeModifiers, paletteSize, colorProfile).
+- Gunakan prior Empirical-Bayes yang lebih kuat (misal ambang efektif >= 80 observasi)
+  dengan lebar kredibel Dirichlet sebelum menggeser distribusi seragam.
+
+4.5 Evaluasi Sadar-Ketidakpastian (Bayesian Board Belief)
+- Simpan top-2 kandidat warna/special + probabilitas terkalibrasi (bukan hanya flag biner
+  uncertainKind).
+- Untuk kandidat swap berisiko tinggi (terutama special swap & extra move), sampel
+  hipotesis kepercayaan papan atau hitung P(swap legal) * EV_jika_legal agar langkah
+  spekulatif di sel abu-abu otomatis terdiskon secara matematis.
+
+4.6 Simulasi Nyata untuk Booster, Perk & Timing
+- Tambahkan primitif aksi yang bisa dieksekusi CascadeSimulator pada BoosterStrategyRegistry
+  (ClearColor, ClearRowCol, ClearArea, CopyCol dengan penalti overwrite, CopySpecial).
+- Di BoosterTargetSolver & TimingAdvisor, jalankan evaluasi ringan:
+  bandingkan EV(booster sekarang -> swap terbaik) vs EV(swap terbaik -> booster).
+- Samakan mekanisme simulasi untuk perk aktif (Hammer, Remove Cross, Detonator, Teleport,
+  Energy Boost), dan lengkapi implementasi BOMBS_ON_REFILL / COLOR_SPAWN_SPECIAL serta
+  mode flags yang masih belum terpakai.
+
+
+================================================================================
+5. PENINGKATAN ARSITEKTUR AKURASI VISION & CAPTURE (LEVEL TERTINGGI)
+================================================================================
+
+5.1 Fusi Temporal CIE Lab + CIEDE2000 + Kovarians Per Warna
+- Simpan EMA/voting per sel di ruang CIE Lab lintas frame stabil; reset EMA hanya pada
+  sel yang piksel lokalnya berubah.
+- Ganti median HSV marginal + deltaE76 dengan geometric median langsung dari piksel
+  sRGB->Lab (buang kilau spekular & bezel gelap) + jarak CIEDE2000 dan kovarians diagonal
+  (sigmaL, sigmaa, sigmab) per warna.
+- Kecualikan ubin WHITE dari estimasi white-balance; ukur tint hanya dari batas sel/UI
+  netral atau gray-world trimmed median.
+- Tambahkan penalti palette-collapse / entropi pada pemilihan profil NORMAL vs ASSIST.
+
+5.2 Plugin Model ML Ringan Offline (INT8 LiteRT/TFLite) di balik TileClassifier
+- Arsitektur tetap 100% offline & tanpa izin baru; tambahkan aturan ProGuard release.
+- CNN kecil INT8 (~300-800 KB, satu batch [N_sel, 48, 48, 3], ~3-8 ms CPU/XNNPACK)
+  dengan 4 kepala output:
+  1) baseColor (7 warna + kosong/none)
+  2) Seluruh 15 SpecialType + none
+  3) Multi-label blocker (frozen, locked, covered)
+  4) Logit/probabilitas terkalibrasi (temperature scaling) untuk engine
+- Pertahankan TemplateEdgeTileClassifier sebagai fallback otomatis.
+- Tambahkan matcher embedding/template offline (pHash atau CNN kecil) untuk ikon 40 Booster
+  & 14 Perk di tray bawah serta digit counter (1..9) pada blocker.
+
+5.3 Closed-Loop Physics Diffing & Kalibrasi Diri
+- Simpan prevStableBoard & bandingkan terhadap postStableBoard lewat CascadeSimulator:
+  - Jika dua tile tidak jadi bertukar/mental kembali -> naikkan kecurigaan locked/frozen/
+    covered dan picu resampling.
+  - Jika SpecialPiece berpindah tanpa ledakan -> tandai false positive special & turunkan
+    confidence.
+  - Clear match-3/4/5 yang terkonfirmasi fisika memberi label warna hampir 100% akurat
+    untuk melatih OnlineCalibrator (aman walau di bawah night-light/skin baru).
+  - Ekstraksi tile baru kolom hasil clear -> sumber data bersih RefillSessionTracker.
+
+5.4 OCR, Anchoring HUD & Deteksi Giliran Lawan yang Adaptif
+- Preprocessing crop OCR: grayscale + kontras adaptif / unsharp mask.
+- Filter elemen ML Kit berbasis boundingBox & confidence (gunakan tinggi font terbesar
+  untuk membedakan skor dari teks kecil; cek irisan elemen bukan sekadar pusat blok).
+- Picu OCR burst singkat tepat setelah papan berubah atau pip berkurang.
+- Anchor area HUD atas & tray bawah relatif terhadap ROI papan + pitch sel (tahan
+  tablet, foldable, split-screen, dan rasio 21:9).
+- Multi-cue giliran lawan: gabungan banner EN/ID + delta highlight kartu lawan dibanding
+  baseline pemain + kenaikan opponentScore; percepat pemulihan saat pip/papan kembali aktif.
+- Frame digest kuantisasi (misal rgb shr 4 / mean-abs-diff) yang ikut meng-hash
+  effectiveMode, status, isPaused, dan activeProfile.
+
+
+================================================================================
+6. BENCHMARK, KALIBRASI & PENGUJIAN OBJEKTIF
+================================================================================
+
+- Korpus Screenshot Nyata: Aktifkan kembali tes screenshot asli di AutoBoardTrackingTest
+  dan kumpulkan set lokal berlabel (normal, Color-Blind Assist, Frozen Feud, night-light,
+  15 special, semua blocker, berbagai rasio layar) + augmentasi blur/glare/kompresi.
+- Oracle-Regret Benchmark (Engine): Bandingkan pilihan top-1 preset FLASH/BALANCED/DEEP
+  melawan referensi oracle (n=256+ sampel, kedalaman lebih dalam) di 100+ papan acak
+  lintas mode dan modifier.
+- Paired Self-Play & Kalibrasi Bobot: Jalankan simulasi berpasangan untuk mengukur win rate,
+  delta skor, rasio capai checkpoint Score Rally, serta ketahanan Cosmic Rush; kalibrasi
+  UtilityWeights berdasarkan data (bukan tebakan manual).
+- Metrik Kalibrasi Probabilitas: Ukur Brier score untuk deadBoardRisk dan
+  extraCascadeProbability, serta coverage interval P25-P90.
+- Tes Regresi Wajib:
+  1) DEEP menghasilkan budget/sampel lebih besar dari NORMAL.
+  2) RefillSessionTracker tidak bias pada data refill sintetis.
+  3) Special frozen/locked tidak meledak dua kali.
+  4) Queen Cobra memilih tetangga terlemah untuk ditimpa.
+  5) Blocker covered tetap terbawa walau baseColor == null.
+  6) BoardStabilityTracker menuntut 2 frame sepakat setelah perubahan 2 sel.
+
+
+================================================================================
+7. ROADMAP EKSEKUSI BERTAHAP
+================================================================================
+
+TAHAP 1 — Quick Win & Perbaikan Bug Kritis (Dampak Langsung, Risiko Rendah)
+- Lepas clamp DEEP vs ThermalLevel.NORMAL.
+- Perbaiki double-detonation frozen/locked di CascadeSimulator.
+- Perbaiki arah Queen Cobra di BoosterTargetSolver & PerkTacticalAdvisor.
+- Perbaiki covered blocker dead code, gradien sumbu X/Y, dan reject WHITE di TileClassifier.
+- Perbaiki borderLuma sampling seluruh papan & brightnessScale kontinu di BoardSampler.
+- Perbaiki AutoBoardCalibrator (coerceIn(6, 9), gap-skip ~2*pitch, markerExcludeRects).
+- Perbaiki OnlineCalibrator (input terkoreksi WB, cek tabrakan targetMap, gate signature).
+- Perbaiki PipReader (excludeRects, konfirmasi 2 frame, soket netral, kunci hue strip).
+- Perbaiki BoardStabilityTracker (2 frame identik), MatchContextLock (izin upgrade
+  PVP_DAILY), recalibrateTrigger manual ROI, dan HudOcrSmoother/Parser.
+
+TAHAP 2 — Fondasi Pengukuran & Benchmark
+- Korpus screenshot berlabel offline + unskip AutoBoardTrackingTest.
+- Oracle-regret benchmark, self-play harness, dan metrik Brier score / coverage P25-P90.
+- Tes regresi untuk seluruh bug Tahap 1.
+
+TAHAP 3 — Lonjakan Kecerdasan Engine
+- Satukan fungsi objektif MC vs deterministik + pruning comparator.
+- Expectimax/beam multi-move per giliran + transposition table + model lawan adaptif.
+- MC variansi rendah (antithetic/stratified) + UCB/LCB racing + RNG Lightning terkoordinasi.
+- RefillSessionTracker berbasis transisi bebas bias.
+- Simulasi nyata pada BoosterTargetSolver, TimingAdvisor, dan PerkTacticalAdvisor.
+- Implementasi mutasi/flag mode yang belum terhubung.
+
+TAHAP 4 — Lonjakan Akurasi Vision & Capture
+- Fusi temporal CIE Lab EMA + geometric median + CIEDE2000 + kovarians per warna.
+- Closed-loop physics diffing & self-supervised online calibration.
+- Integrasi plugin CNN INT8 offline (LiteRT/TFLite) di balik TileClassifier (15 special,
+  blocker multi-label, logit terkalibrasi) + matcher ikon booster/perk & digit counter.
+- OCR burst adaptif, element-level filtering, relative HUD anchoring, multi-cue giliran
+  lawan, dan propagasi Belief top-2 ke dalam engine.
+================================================================================

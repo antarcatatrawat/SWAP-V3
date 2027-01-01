@@ -119,8 +119,12 @@ data class HudFingerprint(
             )
         }
 
-        private fun String.containsAny(vararg keywords: String): Boolean =
-            keywords.any { contains(it) }
+        private fun String.containsAny(vararg keywords: String): Boolean {
+            if (this.isBlank()) return false
+            return keywords.any { kw ->
+                Regex("""\b${Regex.escape(kw)}\b""").containsMatchIn(this)
+            }
+        }
     }
 }
 
@@ -169,13 +173,14 @@ object ModeClassifier {
     const val CONFIDENT_THRESHOLD_PERCENT = 68
     const val PERKIRAAN_THRESHOLD_PERCENT = 32
 
-    // Canonical normalized names of the 9 Daily ∩ Modifier overlaps
+    // Canonical normalized names of the Daily ∩ Modifier overlaps
     val DAILY_MODIFIER_OVERLAPS: Set<String> = setOf(
         "5 colors",
         "anti gravity",
         "blow em up",
         "color crystals",
         "knockout",
+        "mushrooms",
         "rainbow",
         "square match",
         "super sized",

@@ -53,19 +53,41 @@ object AutoBoardCalibrator {
         activePalette: List<PieceColor> = PieceColor.PALETTE_6,
         excludeTopFrac: Float = 0.08f,
         excludeRect: NormalizedRoi? = null,
-        expectedGridDim: Int = 7
+        expectedGridDim: Int = 7,
+        excludeRects: List<NormalizedRoi> = emptyList()
     ): CalibrationResult {
-        val targetDim = expectedGridDim.coerceIn(7, 9)
+        val targetDim = expectedGridDim.coerceIn(6, 9)
         if (imageWidth < 120 || imageHeight < 120 || argbPixels.size < imageWidth * imageHeight) {
             return CalibrationResult(false, null, estimatedRows = targetDim, estimatedCols = targetDim, confidence = 0, reason = "Resolusi gambar terlalu kecil")
         }
 
-        val mask = excludeRect?.takeIf { it.isValidExclude() }?.let { r ->
-            val ml = (r.left * imageWidth).toInt().coerceIn(0, imageWidth - 1)
-            val mt = (r.top * imageHeight).toInt().coerceIn(0, imageHeight - 1)
-            val mr = (r.right * imageWidth).toInt().coerceIn(ml, imageWidth)
-            val mb = (r.bottom * imageHeight).toInt().coerceIn(mt, imageHeight)
-            intArrayOf(ml, mt, mr, mb)
+        val allMasks = buildList {
+            excludeRect?.takeIf { it.isValidExclude() }?.let { r ->
+                val ml = (r.left * imageWidth).toInt().coerceIn(0, imageWidth - 1)
+                val mt = (r.top * imageHeight).toInt().coerceIn(0, imageHeight - 1)
+                val mr = (r.right * imageWidth).toInt().coerceIn(ml, imageWidth)
+                val mb = (r.bottom * imageHeight).toInt().coerceIn(mt, imageHeight)
+                add(intArrayOf(ml, mt, mr, mb))
+            }
+            for (r in excludeRects) {
+                if (!r.isValidExclude()) continue
+                val ml = (r.left * imageWidth).toInt().coerceIn(0, imageWidth - 1)
+                val mt = (r.top * imageHeight).toInt().coerceIn(0, imageHeight - 1)
+                val mr = (r.right * imageWidth).toInt().coerceIn(ml, imageWidth)
+                val mb = (r.bottom * imageHeight).toInt().coerceIn(mt, imageHeight)
+                add(intArrayOf(ml, mt, mr, mb))
+            }
+        }
+        val flatMasks = if (allMasks.isEmpty()) null else {
+            IntArray(allMasks.size * 4).also { arr ->
+                var idx = 0
+                for (m in allMasks) {
+                    arr[idx++] = m[0]
+                    arr[idx++] = m[1]
+                    arr[idx++] = m[2]
+                    arr[idx++] = m[3]
+                }
+            }
         }
 
         // Strategy 1: Exact Periodic Dark-Gap Lattice Detector (matches real Match Masters boards ±2px)
@@ -74,7 +96,7 @@ object AutoBoardCalibrator {
             w = imageWidth,
             h = imageHeight,
             excludeTopFrac = excludeTopFrac,
-            mask = mask,
+            mask = flatMasks,
             allowGridEstimation = allowGridEstimation,
             expectedGridDim = targetDim
         )
@@ -89,7 +111,7 @@ object AutoBoardCalibrator {
             imageHeight = imageHeight,
             allowGridEstimation = allowGridEstimation,
             excludeTopFrac = excludeTopFrac,
-            mask = mask,
+            mask = flatMasks,
             expectedGridDim = targetDim
         )
     }
@@ -117,8 +139,15 @@ object AutoBoardCalibrator {
         val xScanR = (w * 0.985f).toInt().coerceIn(xScanL + 10, w - 1)
         val xStep = maxOf(2, (xScanR - xScanL) / 96)
 
-        fun isMasked(x: Int, y: Int): Boolean =
-            mask != null && x >= mask[0] && x <= mask[2] && y >= mask[1] && y <= mask[3]
+        fun isMasked(x: Int, y: Int): Boolean {
+            if (mask == null) return false
+            var idx = 0
+            while (idx < mask.size) {
+                if (x >= mask[idx] && x <= mask[idx + 2] && y >= mask[idx + 1] && y <= mask[idx + 3]) return true
+                idx += 4
+            }
+            return false
+        }
 
         // 1. Compute horizontal average HSV Value (brightness) profile across board-width span
         val rowV = FloatArray(h) { 1f }
@@ -158,11 +187,21 @@ object AutoBoardCalibrator {
 
                 val chainY = mutableListOf(hLines[i], hLines[j])
                 var lastY = hLines[j].pos
+                var usedSyntheticYGap = false
                 for (k in (j + 1) until hLines.size) {
                     val gap = hLines[k].pos - lastY
                     if (abs(gap - pitch) <= pitch * 0.16f) {
                         chainY += hLines[k]
                         lastY = hLines[k].pos
+                    } else if (!usedSyntheticYGap &&
+                        chainY.size < 10 &&
+                        gap.toFloat() in (pitch * 1.84f)..(pitch * 2.16f)
+                    ) {
+                        val midY = (lastY + hLines[k].pos) / 2
+                        chainY += DarkLine(pos = midY, start = midY - 1, end = midY + 1, width = 2, depth = 0.05f)
+                        chainY += hLines[k]
+                        lastY = hLines[k].pos
+                        usedSyntheticYGap = true
                     } else if (gap > pitch * 1.18f) {
                         break
                     }
@@ -275,7 +314,7 @@ object AutoBoardCalibrator {
                         bottom = bBot.toFloat() / h
                     ).clamped()
                     val conf = (totalScore * 100f).roundToInt().coerceIn(60, 99)
-                    val outDim = if (allowGridEstimation && rows == cols) rows else expectedGridDim
+                    val outDim = if (allowGridEstimation && rows == cols && rows in 6..9) rows else expectedGridDim
                     bestLattice = CalibrationResult(
                         found = true,
                         roi = roi,
@@ -324,11 +363,21 @@ object AutoBoardCalibrator {
                 if (abs(p - targetPitch) > targetPitch * 0.18f) continue
                 val chain = mutableListOf(vLines[i], vLines[j])
                 var lastX = vLines[j].pos
+                var usedSyntheticXGap = false
                 for (k in (j + 1) until vLines.size) {
                     val gap = vLines[k].pos - lastX
                     if (abs(gap - p) <= p * 0.16f) {
                         chain += vLines[k]
                         lastX = vLines[k].pos
+                    } else if (!usedSyntheticXGap &&
+                        chain.size < 10 &&
+                        gap.toFloat() in (p * 1.84f)..(p * 2.16f)
+                    ) {
+                        val midX = (lastX + vLines[k].pos) / 2
+                        chain += DarkLine(pos = midX, start = midX - 1, end = midX + 1, width = 2, depth = 0.05f)
+                        chain += vLines[k]
+                        lastX = vLines[k].pos
+                        usedSyntheticXGap = true
                     } else if (gap > p * 1.18f) {
                         break
                     }
@@ -466,8 +515,15 @@ object AutoBoardCalibrator {
         val endY = (imageHeight * 0.96f).toInt().coerceIn(startY + 1, imageHeight - 1)
         val step = maxOf(2, minDim / 150)
 
-        fun isMasked(x: Int, y: Int): Boolean =
-            mask != null && x >= mask[0] && x <= mask[2] && y >= mask[1] && y <= mask[3]
+        fun isMasked(x: Int, y: Int): Boolean {
+            if (mask == null) return false
+            var idx = 0
+            while (idx < mask.size) {
+                if (x >= mask[idx] && x <= mask[idx + 2] && y >= mask[idx + 1] && y <= mask[idx + 3]) return true
+                idx += 4
+            }
+            return false
+        }
 
         val rowScores = FloatArray(imageHeight)
         val rowHasData = BooleanArray(imageHeight)
@@ -648,8 +704,15 @@ object AutoBoardCalibrator {
         val h = b0 - t0
         if (w < 40 || h < 40) return intArrayOf(l0, t0, r0, b0)
 
-        fun masked(x: Int, y: Int): Boolean =
-            mask != null && x >= mask[0] && x <= mask[2] && y >= mask[1] && y <= mask[3]
+        fun masked(x: Int, y: Int): Boolean {
+            if (mask == null) return false
+            var idx = 0
+            while (idx < mask.size) {
+                if (x >= mask[idx] && x <= mask[idx + 2] && y >= mask[idx + 1] && y <= mask[idx + 3]) return true
+                idx += 4
+            }
+            return false
+        }
 
         val trimX = (w * 0.06f).toInt().coerceAtLeast(2)
         val trimY = (h * 0.06f).toInt().coerceAtLeast(2)
@@ -712,8 +775,15 @@ object AutoBoardCalibrator {
             return ScoredCandidate(left, top, right, bottom, 0.1f, 7, 7, "Rasio bukan persegi (kemungkinan banner/lobi)")
         }
 
-        fun masked(x: Int, y: Int): Boolean =
-            mask != null && x >= mask[0] && x <= mask[2] && y >= mask[1] && y <= mask[3]
+        fun masked(x: Int, y: Int): Boolean {
+            if (mask == null) return false
+            var idx = 0
+            while (idx < mask.size) {
+                if (x >= mask[idx] && x <= mask[idx + 2] && y >= mask[idx + 1] && y <= mask[idx + 3]) return true
+                idx += 4
+            }
+            return false
+        }
 
         val subTileCount = IntArray(9)
         val subTotalCount = IntArray(9)

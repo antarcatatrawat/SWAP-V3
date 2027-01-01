@@ -1,0 +1,196 @@
+# SWAP-V3 — Roadmap Peningkatan Akurasi & Kecerdasan
+
+> **Target:** membawa Match Masters Advisor ke level akurasi & kualitas keputusan tertinggi,
+> tanpa melanggar filosofi proyek: **offline, read-only, tanpa auto-tap, tanpa API/cloud/analytics.**
+>
+> Repo: https://github.com/antarcatatrawat/SWAP-V3
+> Disusun: 1 Januari 2027 — berdasarkan audit kode `vision/`, `engine/`, dan README.
+
+---
+
+## 0. Kondisi Saat Ini (fondasi yang sudah bagus)
+
+| Komponen | Status |
+|---|---|
+| Monte Carlo dengan Common Random Numbers (CRN) | ✅ seed terkunci per `boardSignature` |
+| Successive halving (Round 1 → Round 2 finalis) | ✅ tapi masih fixed top-8 |
+| Refill distribution belajar dari papan (Dirichlet, `alphaPrior = 3.0`) | ✅ aktif setelah ≥30 observasi |
+| Thermal-aware budget + degradasi graceful | ✅ preset & deadline nanos |
+| Arsitektur classifier pluggable (`SpecialDetector.setClassifier`) | ✅ slot CNN sudah disiapkan |
+| Koreksi sel via tap + bingkai oranye | ✅ belum dimanfaatkan sebagai data latih |
+
+**Kesimpulan audit:** upgrade terbesar bukan "tambah AI baru", melainkan
+(1) ganti heuristik vision dengan model kecil yang belajar dari data nyata, dan
+(2) kalibrasi seluruh bobot scoring engine terhadap skor asli game.
+
+---
+
+## A. Akurasi Pembacaan Papan (Vision)
+
+### A1. Pasang CNN kecil INT8 via slot yang sudah ada 🔥
+- [ ] Buat model multi-head: warna + special + blocker (frozen/locked/covered)
+- [ ] Input crop sel ~48×48, INT8 quantized (LiteRT/TFLite), target ~100–300 KB, <1 ms/sel
+- [ ] Pasang lewat `SpecialDetector.setClassifier()` — arsitektur sudah siap, caller tidak berubah
+- [ ] HSV classifier tetap jadi fallback + cross-check; dua model tidak sepakat → tandai oranye
+
+**Alasan:** `TemplateEdgeTileClassifier` murni heuristik geometris dengan puluhan magic
+number (`0.34f`, `0.45f`, `0.72f`, ...) dan confidence statis palsu (special selalu `0.78f`).
+Rentan terhadap perubahan palet event, partikel, dan pencahayaan.
+
+**File terkait:** `vision/SpecialDetector.kt`, `vision/TileClassifier.kt`
+
+### A2. Ubah koreksi tap pengguna jadi data latih gratis 🔥
+- [ ] Setiap koreksi sel: simpan crop + label lokal (opt-in, ekspor manual, tanpa analytics)
+- [ ] Ekspor dataset → latih CNN di PC → bundle hasil ke `assets/`
+- [ ] Bentuk *data flywheel*: makin sering dipakai, makin akurat
+
+**Alasan:** papan salah baca = label ground truth paling berharga. Beberapa minggu
+pemakaian normal menghasilkan ribuan sel dari perangkat & kondisi nyata.
+
+### A3. Fusi temporal, bukan keputusan per-frame
+- [ ] Akumulasi bukti per sel lintas frame stabil (voting / log-odds)
+- [ ] Kunci papan hanya jika semua sel konsisten N frame (mis. 3–5)
+- [ ] Manfaatkan `BoardStabilityTracker` yang sudah ada
+
+**Alasan:** partikel, animasi swap, dan glare sesaat adalah sumber salah baca terbesar;
+voting multi-frame menghabisinya hampir total.
+
+**File terkait:** `capture/BoardStabilityTracker.kt`, `vision/BoardSampler.kt`
+
+### A4. Delta-E76 → CIEDE2000 + adaptasi prototipe online
+- [ ] Ganti `deltaE76` dengan CIEDE2000 (lebih akurat di biru/merah gelap)
+- [ ] Clustering ringan (k-means, palet ~6 warna) per sesi untuk adaptasi prototipe
+      ke tema/event/night-shift perangkat secara otomatis
+
+**File terkait:** `vision/HsvClassifier.kt`
+
+### A5. Kalibrasi confidence yang jujur
+- [ ] Bangun reliability diagram dari dataset A2
+- [ ] Temperature scaling / isotonic regression agar confidence = probabilitas benar
+- [ ] Baru setelah itu threshold `0.72` / `0.56` benar-benar bermakna statistik
+
+**Alasan:** confidence `0.78f` statis dan `MIN_RECOMMENDATION_CONFIDENCE = 0.72f`
+saat ini adalah tebakan, bukan probabilitas terkalibrasi.
+
+### A6. OCR HUD: constraint + state machine
+- [ ] Whitelist karakter digit + upscale ROI sebelum ML Kit
+- [ ] Voting temporal antar-frame
+- [ ] Sanity check logika game: sisa langkah hanya turun 1 per giliran, skor monoton naik
+- [ ] Nilai mustahil → tolak, pakai nilai sebelumnya
+
+**File terkait:** `vision/HudOcrReader.kt`, `vision/HudOcrParser.kt`
+
+---
+
+## B. Kecerdasan Engine
+
+### B1. Ganti magic number scoring dengan bobot yang dipelajari dari data nyata 🔥
+- [ ] Rekam tuple (papan sebelum, swap, poin aktual dari HUD sesudah) secara lokal
+- [ ] Fit bobot via regresi / CMA-ES offline agar prediksi engine cocok dengan skor asli game
+- [ ] Bundle bobot hasil kalibrasi sebagai preset baru (heuristik lama jadi fallback)
+
+**Konstanta tebakan yang perlu dikalibrasi (temuan audit):**
+| Konstanta | Nilai sekarang | Lokasi |
+|---|---|---|
+| Extra move | `18.0` | `MonteCarloRefill.kt` |
+| Special value | `12.0 × multiplier` | `MonteCarloRefill.kt` |
+| Combo bonus | `30.0` | `MonteCarloRefill.kt` |
+| Risk term | `0.38 / 0.10 / 0.08` | `RecommendationEngineV2.kt` |
+| PvP denial | `PVP_DENIAL_WEIGHT = 0.30` | `RecommendationEngineV2.kt` |
+
+**Alasan:** README sendiri mengakui ranking bersifat heuristik. Kalibrasi terhadap skor
+asli = lompatan kecerdasan terbesar, lebih besar dari algoritma search apa pun.
+
+### B2. Validasi asumsi refill
+- [ ] Lacak tile baru yang muncul setelah cascade, uji terhadap distribusi uniform
+- [ ] Cek bias umum match-3: anti-match instan, bobot per kolom, pity system
+- [ ] Tambah distribusi per-mode/event + peluruhan recency (bukan global)
+
+**Alasan:** `RefillDistribution` mengasumsikan refill i.i.d. menurut frekuensi warna.
+Jika asumsi salah, seluruh EV Monte Carlo bias sistematis.
+
+**File terkait:** `engine/MonteCarloRefill.kt`
+
+### B3. Search lebih dalam dengan budget yang sama
+- [ ] Expectimax depth 3 (sekarang follow-up depth 2) untuk 2–3 finalis teratas,
+      dengan sparse sampling / progressive widening
+- [ ] **Anytime refinement:** terus tambah sampel selama user belum swap —
+      waktu menganggur = komputasi gratis, saran makin tajam tiap detik
+- [ ] **Quasi-Monte Carlo (Sobol) + control variates** (poin cascade deterministik
+      sebagai kontrol) → konvergensi lebih cepat pada jumlah sampel & thermal budget sama
+
+**File terkait:** `engine/MonteCarloRefill.kt`, `engine/RecommendationEngineV2.kt`
+
+### B4. Successive halving yang statistik, bukan fixed top-8
+- [ ] Ganti `prePool.take(8)` dengan pruning berbasis confidence interval
+      (Hoeffding / empirical Bernstein)
+- [ ] Buang kandidat hanya jika *secara statistik* kalah
+- [ ] Alokasikan sampel adaptif ke kandidat yang berdekatan
+
+**Hasil:** jaminan probabilitas memilih move terbaik, bukan sekadar "8 teratas heuristik".
+
+### B5. Objective = menang, bukan poin
+- [ ] Untuk sisa langkah ≤3–4: hitung **P(menang)** dari sebaran skor akhir MC vs target/lawan
+- [ ] Pilih swap yang memaksimalkan peluang menang, bukan EV poin
+- [ ] Nilai extra move & denial PvP jadi dinamis terhadap konteks
+      (menjelang akhir game, extra move bisa bernilai jauh di atas `18.0`)
+
+### B6. Keputusan tahan-baca-salah (robust to misread)
+- [ ] Sampel beberapa *hipotesis papan* dari distribusi warna sel yang ragu
+- [ ] Evaluasi top swap di semua hipotesis → pilih paling robust (EV rata-rata / maximin)
+- [ ] Jika selisih EV dua swap teratas < noise, pilih yang tidak bergantung pada sel ragu
+
+**Alasan:** menutup celah "akurasi vision 99% tapi 1% salah baca justru di sel kritis".
+
+### B7. Performa = kecerdasan yang bisa dibeli
+- [ ] Representasi papan bitboard (1×`UInt64` per warna, deteksi match via bit-shift)
+- [ ] Engine inti di native (Rust/C++ NDK) → target 10–100× throughput simulasi
+- [ ] Sampel MC naik drastis di budget termal yang sama
+
+**Catatan:** investasi engineering terbesar, tapi efeknya menguatkan semua poin B lainnya.
+
+**File terkait:** `engine/CascadeSimulator.kt`, `model/BoardModels.kt`
+
+### B8. PairRecommender: dari bobot tetap ke win-rate personal
+- [ ] Statistik win/loss lokal pengguna per (mode, booster, perk-pair)
+- [ ] Bayesian shrinkage ke prior heuristik yang ada (3.640 kombinasi tetap dievaluasi)
+- [ ] Makin sering dipakai makin pintar secara personal — tetap 100% offline
+
+**File terkait:** `engine/PairRecommender.kt`
+
+---
+
+## C. Urutan Pengerjaan
+
+| Prioritas | Item | Effort | Dampak |
+|---|---|---|---|
+| 1 | A2 — Logging koreksi tap + golden dataset screenshot (CI accuracy gate) | Kecil | Fondasi semua |
+| 2 | A3 + A6 — Fusi temporal multi-frame + sanity check HUD | Kecil | Salah baca turun drastis |
+| 3 | B1 + B2 — Kalibrasi bobot scoring & validasi refill dari data nyata | Sedang | Lompatan kecerdasan #1 |
+| 4 | B3 + B4 — Anytime refinement + QMC + halving statistik | Sedang | Ranking lebih benar, budget sama |
+| 5 | A1 + A4 + A5 — CNN INT8 + CIEDE2000 + kalibrasi confidence | Sedang | Akurasi vision mendekati ceiling |
+| 6 | B5 + B6 — P(menang) endgame + robust board hypotheses | Sedang | Kualitas keputusan PvP |
+| 7 | B7 — Bitboard / native engine | Besar | 10–100× sampel |
+| 8 | B8 — Win-rate personal PairRecommender | Sedang | Personalisasi loadout |
+
+---
+
+## D. KPI & Regression Gate
+
+Tambahkan sebagai regression test (melengkapi 40+ file test yang sudah ada di `app/src/test/`):
+
+- [ ] **Akurasi sel ≥99,5%** pada golden dataset screenshot berlabel
+- [ ] **Top-1 agreement ≥95%** terhadap "oracle" = engine yang sama dengan
+      10.000 sampel MC tanpa deadline
+- [ ] Latency & thermal budget preset yang ada tidak boleh regresi
+- [ ] Kalibrasi confidence: ECE (Expected Calibration Error) turun terukur setelah A5
+
+---
+
+## E. Batasan Realistis (pertahankan kejujuran README)
+
+- Refill acak berarti **tidak ada saran yang bisa menjamin menang** — Mean/P25/P90
+  tetap ringkasan sampel, bukan angka resmi game.
+- Semua upgrade di atas tetap: offline, read-only, tanpa auto-tap, tanpa membaca
+  memori game, tanpa cloud/analytics. Data latih & statistik hanya tersimpan lokal
+  dan ekspor manual oleh pengguna.

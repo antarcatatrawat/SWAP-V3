@@ -34,7 +34,9 @@ object TimingAdvisor {
         strategyProfile: StrategyProfile? = null,
         loadoutContext: LoadoutStrategyContext? = null,
         perkAdvice: PerkTacticalAdvice? = null,
-        boosterTarget: BoosterTargetRecommendation? = null
+        boosterTarget: BoosterTargetRecommendation? = null,
+        topMcEv: Double? = null,
+        topWinProb: Double? = null
     ): TimingAdvice {
         val strategy = strategyProfile ?: StrategyProfileResolver.resolve(mode, params)
         val loadout = loadoutContext ?: LoadoutStrategyContext.from(mode, params, strategy)
@@ -137,8 +139,17 @@ object TimingAdvisor {
                     chargeProgressText = progressLabel
                 )
             }
+            val swapEv = topMcEv ?: topSim?.directPoints?.toDouble()
+            val boosterSimPts = boosterTarget?.simulatedPointsEstimate?.toDouble()
+            val criticalWinUrgent = moveZone == MoveZone.CRITICAL &&
+                boosterTarget?.isReadyToActivate == true &&
+                boosterSimPts != null &&
+                swapEv != null &&
+                boosterSimPts >= swapEv + 22.0 &&
+                (topWinProb == null || topWinProb < 0.48)
+
             val safeToKeepCreatedSpecial = !strategy.isPvpOpponentActive || (topSim?.extraMoveCount ?: 0) > 0
-            if (topSim != null && (topSim.extraMoveCount > 0 || (topSim.createdSpecials.isNotEmpty() && safeToKeepCreatedSpecial))) {
+            if (!criticalWinUrgent && topSim != null && (topSim.extraMoveCount > 0 || (topSim.createdSpecials.isNotEmpty() && safeToKeepCreatedSpecial))) {
                 val pattern = booster?.activationPatternNote?.let { " ($it)" } ?: ""
                 val extraReason = if (loadout.isRecolorOrTransformBooster) {
                     "Ambil Match 4+/Special #1 dulu agar tidak terhapus efek ${booster?.shortName ?: "booster"}$pattern."
@@ -163,6 +174,23 @@ object TimingAdvisor {
                     chargeProgressText = progressLabel
                 )
             }
+            // In non-PvP modes, if MC EV of swap #1 cleanly beats simulated booster clear and booster isn't snowballing, take swap #1 first
+            if (!criticalWinUrgent &&
+                !strategy.isPvpOpponentActive &&
+                moveZone != MoveZone.CRITICAL &&
+                booster?.snowballSelfCharge != true &&
+                swapEv != null &&
+                boosterSimPts != null &&
+                swapEv >= boosterSimPts + 18.0
+            ) {
+                return TimingAdvice(
+                    shortChip = "Booster: Sesudah #1 (MC EV)",
+                    detail = "MC EV swap #1 (~${swapEv.toInt()} pts) melampaui simulasi target booster (~${boosterSimPts.toInt()} pts) — ambil swap #1 dulu.",
+                    actionKind = BoosterActionKind.HOLD_AFTER_MOVE,
+                    pillLabel = "Sesudah #1",
+                    chargeProgressText = progressLabel
+                )
+            }
             val soloNote = if (!strategy.officialMode.isPvP && booster?.soloStatus == VerificationStatus.UNKNOWN) {
                 " • efek Solo belum terkonfirmasi (konservatif)"
             } else ""
@@ -172,6 +200,9 @@ object TimingAdvisor {
             val readyDetail = buildString {
                 if (boosterTarget != null) {
                     append(boosterTarget.detailReason)
+                    if (boosterSimPts != null && swapEv != null) {
+                        append(" • Sim booster ~${boosterSimPts.toInt()} vs MC swap #1 ~${swapEv.toInt()}")
+                    }
                     if (boosterTarget.isEstimated) append(" (ESTIMATED)")
                     append(" • ")
                 }
@@ -183,6 +214,9 @@ object TimingAdvisor {
                         else -> "aktifkan sebelum giliran berakhir."
                     }
                 )
+                if (topWinProb != null && moveZone == MoveZone.CRITICAL) {
+                    append(" • P(win) ~${(topWinProb * 100.0).toInt()}%")
+                }
                 if (params.boosterActivationsThisTurn == 0 && booster?.activationPatternNote != null) {
                     append(" • ").append(booster.activationPatternNote)
                 }

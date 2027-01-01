@@ -124,11 +124,23 @@ class SpecialDetectorTest {
         val tinyPixels = IntArray(12 * 12) { white }
         assertNull(SpecialDetector.detect(tinyPixels, 12, 12, 0, 0, 12, 12, PieceColor.RED, detectMushrooms = true).type)
 
-        // White piece skips directional arrows & mushrooms to avoid false white-on-white hits
-        val arrowHPixels = buildCellPixels(red) { _, _, dx, dy, _ ->
-            if (abs(dy) < 0.16f && abs(dx) in 0.28f..0.80f) white else red
+        // Plain uniform white or washed-out glare tile is not misclassified as arrow or mushroom
+        val uniformWhitePixels = IntArray(size * size) { white }
+        assertNull(SpecialDetector.detect(uniformWhitePixels, size, size, 0, 0, size, size, PieceColor.WHITE, detectMushrooms = true).type)
+
+        val offWhiteGlarePixels = buildCellPixels(0xFFF6F6F6.toInt()) { _, _, dx, dy, _ ->
+            if (abs(dy) < 0.16f && abs(dx) in 0.28f..0.80f) white else 0xFFF3F3F3.toInt()
         }
-        assertNull(SpecialDetector.detect(arrowHPixels, size, size, 0, 0, size, size, PieceColor.WHITE, detectMushrooms = false).type)
+        assertNull(SpecialDetector.detect(offWhiteGlarePixels, size, size, 0, 0, size, size, PieceColor.WHITE, detectMushrooms = false).type)
+
+        // Real WHITE-base mushroom & contrasting WHITE-base arrow are detected accurately (7-color mode)
+        val whiteBaseArrowH = buildCellPixels(0xFF424A56.toInt()) { _, _, dx, dy, _ ->
+            if (abs(dy) < 0.16f && abs(dx) in 0.28f..0.80f) white else 0xFF424A56.toInt()
+        }
+        assertEquals(
+            SpecialType.ARROW_H,
+            SpecialDetector.detect(whiteBaseArrowH, size, size, 0, 0, size, size, PieceColor.WHITE, detectMushrooms = false).type
+        )
 
         val mushroomPixels = buildCellPixels(0xFF1E88E5.toInt()) { _, _, dx, dy, _ ->
             when {
@@ -137,7 +149,10 @@ class SpecialDetectorTest {
                 else -> 0xFF1E88E5.toInt()
             }
         }
-        assertNull(SpecialDetector.detect(mushroomPixels, size, size, 0, 0, size, size, PieceColor.WHITE, detectMushrooms = true).type)
+        assertEquals(
+            SpecialType.MUSHROOM,
+            SpecialDetector.detect(mushroomPixels, size, size, 0, 0, size, size, PieceColor.WHITE, detectMushrooms = true).type
+        )
 
         // Plain uniform color tile is never misclassified as a special
         val plainPixels = IntArray(size * size) { red }

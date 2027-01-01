@@ -20,10 +20,66 @@ data class HudVisualScanResult(
     val boosterTierHint: BoosterTier? = null,
     val perk1Available: Boolean? = null,
     val perk2Available: Boolean? = null,
-    val hasBottomTrayVisible: Boolean = false
+    val hasBottomTrayVisible: Boolean = false,
+    val boosterIconSig: IconVisualSignature? = null,
+    val perk1IconSig: IconVisualSignature? = null,
+    val perk2IconSig: IconVisualSignature? = null
+)
+
+data class HudAnchorBands(
+    val leftMinFrac: Float,
+    val leftMaxFrac: Float,
+    val centerMinFrac: Float,
+    val centerMaxFrac: Float,
+    val rightMinFrac: Float,
+    val rightMaxFrac: Float,
+    val trayMinFrac: Float,
+    val trayMaxFrac: Float
 )
 
 object HudVisualScanner {
+
+    /**
+     * Computes adaptive normalized horizontal HUD bands anchored to the detected board ROI.
+     * Preserves standard 20:9 portrait phone bounds while keeping tablet/foldable letterboxed
+     * score cards and bottom trays tightly aligned with the board edges.
+     */
+    fun computeHudAnchorBands(
+        imageWidth: Int,
+        imageHeight: Int,
+        roi: NormalizedRoi
+    ): HudAnchorBands {
+        val aspect = if (imageHeight > 0) imageWidth.toFloat() / imageHeight.toFloat() else 0.5f
+        val roiW = (roi.right - roi.left).coerceIn(0.25f, 1.0f)
+        // Standard phones (~9:16..20:9) fill nearly full width; wide tablets letterbox the board
+        val isWideOrLetterboxed = aspect >= 0.68f || roiW < 0.78f
+        if (!isWideOrLetterboxed) {
+            return HudAnchorBands(
+                leftMinFrac = 0.04f,
+                leftMaxFrac = 0.36f,
+                centerMinFrac = 0.37f,
+                centerMaxFrac = 0.63f,
+                rightMinFrac = 0.64f,
+                rightMaxFrac = 0.96f,
+                trayMinFrac = 0.06f,
+                trayMaxFrac = 0.94f
+            )
+        }
+        val pad = (roiW * 0.05f).coerceIn(0.01f, 0.04f)
+        val bandL = (roi.left - pad).coerceIn(0.02f, 0.45f)
+        val bandR = (roi.right + pad).coerceIn(bandL + 0.35f, 0.98f)
+        val span = bandR - bandL
+        return HudAnchorBands(
+            leftMinFrac = bandL,
+            leftMaxFrac = (bandL + span * 0.34f).coerceIn(bandL + 0.10f, 0.48f),
+            centerMinFrac = (bandL + span * 0.35f).coerceIn(0.20f, 0.60f),
+            centerMaxFrac = (bandL + span * 0.65f).coerceIn(0.40f, 0.80f),
+            rightMinFrac = (bandL + span * 0.66f).coerceIn(0.52f, bandR - 0.10f),
+            rightMaxFrac = bandR,
+            trayMinFrac = bandL,
+            trayMaxFrac = bandR
+        )
+    }
 
     fun scan(
         argbPixels: IntArray,
@@ -31,7 +87,8 @@ object HudVisualScanner {
         imageHeight: Int,
         roi: NormalizedRoi,
         excludeRect: NormalizedRoi? = null,
-        excludeRects: List<NormalizedRoi> = emptyList()
+        excludeRects: List<NormalizedRoi> = emptyList(),
+        isColorBlindAssist: Boolean = false
     ): HudVisualScanResult {
         if (imageWidth <= 8 || imageHeight <= 8 || argbPixels.size < imageWidth * imageHeight) {
             return HudVisualScanResult()
@@ -51,6 +108,8 @@ object HudVisualScanner {
 
         val exBounds = toFlatPixelBounds(excludes, imageWidth, imageHeight)
 
+        val bands = computeHudAnchorBands(imageWidth, imageHeight, roi)
+
         // ─── 1. TOP HUD SCAN ───
         var hasDualCards = false
         var hasSingleBar = false
@@ -62,9 +121,9 @@ object HudVisualScanner {
 
         if (topEndY - statusSkipY >= 12) {
             val topMidY = statusSkipY + ((topEndY - statusSkipY) * 0.65f).toInt()
-            val leftStats = scanRegionStats(argbPixels, imageWidth, imageHeight, (0.04f * imageWidth).toInt(), statusSkipY, (0.36f * imageWidth).toInt(), topEndY, exBounds)
-            val centerStats = scanRegionStats(argbPixels, imageWidth, imageHeight, (0.37f * imageWidth).toInt(), statusSkipY, (0.63f * imageWidth).toInt(), topEndY, exBounds)
-            val rightStats = scanRegionStats(argbPixels, imageWidth, imageHeight, (0.64f * imageWidth).toInt(), statusSkipY, (0.96f * imageWidth).toInt(), topEndY, exBounds)
+            val leftStats = scanRegionStats(argbPixels, imageWidth, imageHeight, (bands.leftMinFrac * imageWidth).toInt(), statusSkipY, (bands.leftMaxFrac * imageWidth).toInt(), topEndY, exBounds)
+            val centerStats = scanRegionStats(argbPixels, imageWidth, imageHeight, (bands.centerMinFrac * imageWidth).toInt(), statusSkipY, (bands.centerMaxFrac * imageWidth).toInt(), topEndY, exBounds)
+            val rightStats = scanRegionStats(argbPixels, imageWidth, imageHeight, (bands.rightMinFrac * imageWidth).toInt(), statusSkipY, (bands.rightMaxFrac * imageWidth).toInt(), topEndY, exBounds)
 
             // Dual score cards: strong UI activity on BOTH left and right sides
             hasDualCards = leftStats.vibrantOrBrightRatio >= 0.14f &&
@@ -75,26 +134,37 @@ object HudVisualScanner {
             hasSingleBar = !hasDualCards && (centerStats.vibrantOrBrightRatio >= 0.18f || leftStats.vibrantOrBrightRatio >= 0.16f)
 
             // Cosmic Rush Oxygen bar: wide bright cyan concentration across top HUD
-            val topSpanStats = scanRegionStats(argbPixels, imageWidth, imageHeight, (0.14f * imageWidth).toInt(), statusSkipY, (0.86f * imageWidth).toInt(), topEndY, exBounds)
+            val spanL = ((bands.leftMinFrac + 0.10f * (bands.rightMaxFrac - bands.leftMinFrac)) * imageWidth).toInt()
+            val spanR = ((bands.rightMaxFrac - 0.10f * (bands.rightMaxFrac - bands.leftMinFrac)) * imageWidth).toInt()
+            val topSpanStats = scanRegionStats(argbPixels, imageWidth, imageHeight, spanL, statusSkipY, spanR, topEndY, exBounds)
             hasOxygen = topSpanStats.cyanRatio >= 0.14f
 
             // Knockout Dual HP bars: green left + red right
             hasHpBars = leftStats.greenRatio >= 0.10f && rightStats.redRatio >= 0.10f
 
             // Visual turn highlight in PvP: glowing/bright frame stronger on right than left,
-            // guarded against floating bar / marker occlusion (excludes) on the left portrait card.
-            if (hasDualCards && leftStats.sampleCount >= 12 && rightStats.sampleCount >= 12) {
+            // guarded against floating bar / marker occlusion (excludes) on BOTH cards.
+            if (hasDualCards && leftStats.sampleCount >= 12 && rightStats.sampleCount >= 12 &&
+                leftStats.vibrantOrBrightRatio >= 0.14f && rightStats.brightGlowRatio >= 0.20f
+            ) {
                 val leftBarOverlap = rectOverlapFraction(
                     excludes,
-                    0.04f,
+                    bands.leftMinFrac,
                     statusSkipY.toFloat() / imageHeight,
-                    0.36f,
+                    bands.leftMaxFrac,
                     topEndY.toFloat() / imageHeight
                 )
-                if (leftBarOverlap < 0.25f) {
+                val rightBarOverlap = rectOverlapFraction(
+                    excludes,
+                    bands.rightMinFrac,
+                    statusSkipY.toFloat() / imageHeight,
+                    bands.rightMaxFrac,
+                    topEndY.toFloat() / imageHeight
+                )
+                if (leftBarOverlap < 0.25f && rightBarOverlap < 0.25f) {
                     val leftActivity = leftStats.brightGlowRatio + leftStats.goldRatio * 0.8f
                     val rightActivity = rightStats.brightGlowRatio + rightStats.goldRatio * 0.8f
-                    oppTurnVisual = rightActivity > leftActivity + 0.24f &&
+                    oppTurnVisual = rightActivity > leftActivity + 0.28f &&
                         rightActivity >= 0.30f &&
                         leftActivity < 0.28f
                 }
@@ -110,11 +180,14 @@ object HudVisualScanner {
             // Dynamic Hot Color swatch near lower-center of top HUD (narrowed to avoid portraits)
             val swatchTop = (topEndY - ((topEndY - statusSkipY) * 0.34f).toInt()).coerceAtLeast(topMidY)
             if (topEndY - swatchTop >= 6) {
+                val swL = (bands.centerMinFrac + 0.03f).coerceAtMost(0.45f)
+                val swR = (bands.centerMaxFrac - 0.03f).coerceAtLeast(swL + 0.10f)
                 hotColorHint = detectDominantColorSwatch(
                     argbPixels, imageWidth, imageHeight,
-                    (0.40f * imageWidth).toInt(), swatchTop,
-                    (0.60f * imageWidth).toInt(), topEndY,
-                    exBounds
+                    (swL * imageWidth).toInt(), swatchTop,
+                    (swR * imageWidth).toInt(), topEndY,
+                    exBounds,
+                    isColorBlindAssist = isColorBlindAssist
                 )
             }
         }
@@ -126,25 +199,31 @@ object HudVisualScanner {
         var perk1Avail: Boolean? = null
         var perk2Avail: Boolean? = null
         var trayVisible = false
+        var boosterIconSig: IconVisualSignature? = null
+        var perk1IconSig: IconVisualSignature? = null
+        var perk2IconSig: IconVisualSignature? = null
 
         if (bottomEndY - bottomStartY >= 16) {
             val trayH = bottomEndY - bottomStartY
+            val traySpan = (bands.trayMaxFrac - bands.trayMinFrac).coerceAtLeast(0.40f)
+            fun trayX(rel: Float): Int = ((bands.trayMinFrac + rel * traySpan) * imageWidth).toInt()
+
             val barBandTop = bottomStartY + (trayH * 0.08f).toInt()
             val barBandBot = bottomStartY + (trayH * 0.78f).toInt()
             val boosterStats = scanRegionStats(
                 argbPixels, imageWidth, imageHeight,
-                (0.08f * imageWidth).toInt(), barBandTop,
-                (0.46f * imageWidth).toInt(), barBandBot,
+                trayX(0.02f), barBandTop,
+                trayX(0.45f), barBandBot,
                 exBounds
             )
 
-            // Scan horizontal charge bar strip (approx x=0.14..0.46, lower/mid tray)
+            // Scan horizontal charge bar strip (left half of tray)
             val chargeStripTop = bottomStartY + (trayH * 0.35f).toInt()
             val chargeStripBot = bottomStartY + (trayH * 0.85f).toInt()
             val chargeScan = scanBoosterChargeBar(
                 argbPixels, imageWidth, imageHeight,
-                (0.12f * imageWidth).toInt(), chargeStripTop,
-                (0.46f * imageWidth).toInt(), chargeStripBot,
+                trayX(0.07f), chargeStripTop,
+                trayX(0.45f), chargeStripBot,
                 exBounds
             )
             boosterFill = chargeScan.fillRatio
@@ -153,16 +232,31 @@ object HudVisualScanner {
 
             tierHint = classifyTierFromTrayStats(boosterStats)
 
-            // Perk 1 (~0.54..0.73) & Perk 2 (~0.74..0.93)
             val perkTop = bottomStartY + (trayH * 0.12f).toInt()
             val perkBot = bottomStartY + (trayH * 0.82f).toInt()
-            val perk1Stats = scanRegionStats(argbPixels, imageWidth, imageHeight, (0.54f * imageWidth).toInt(), perkTop, (0.72f * imageWidth).toInt(), perkBot, exBounds)
-            val perk2Stats = scanRegionStats(argbPixels, imageWidth, imageHeight, (0.75f * imageWidth).toInt(), perkTop, (0.93f * imageWidth).toInt(), perkBot, exBounds)
+            val p1L = trayX(0.54f)
+            val p1R = trayX(0.75f)
+            val p2L = trayX(0.78f)
+            val p2R = trayX(0.99f)
+            val perk1Stats = scanRegionStats(argbPixels, imageWidth, imageHeight, p1L, perkTop, p1R, perkBot, exBounds)
+            val perk2Stats = scanRegionStats(argbPixels, imageWidth, imageHeight, p2L, perkTop, p2R, perkBot, exBounds)
 
             trayVisible = boosterStats.sampleCount > 0 && (boosterStats.vibrantOrBrightRatio >= 0.06f || boosterFill > 0f || perk1Stats.vibrantOrBrightRatio >= 0.06f)
             if (trayVisible) {
-                perk1Avail = perk1Stats.meanSaturation >= 0.20f && perk1Stats.vibrantOrBrightRatio >= 0.14f
-                perk2Avail = perk2Stats.meanSaturation >= 0.20f && perk2Stats.vibrantOrBrightRatio >= 0.14f
+                perk1Avail = classifyPerkSlotAvailability(perk1Stats)
+                perk2Avail = classifyPerkSlotAvailability(perk2Stats)
+                boosterIconSig = VisualLoadoutMatcher.extractSignature(
+                    argbPixels, imageWidth, imageHeight,
+                    trayX(0.02f), barBandTop, trayX(0.28f), barBandBot, exBounds
+                ).takeIf { it.validSamples >= 12 }
+                perk1IconSig = VisualLoadoutMatcher.extractSignature(
+                    argbPixels, imageWidth, imageHeight,
+                    p1L, perkTop, p1R, perkBot, exBounds
+                ).takeIf { it.validSamples >= 8 }
+                perk2IconSig = VisualLoadoutMatcher.extractSignature(
+                    argbPixels, imageWidth, imageHeight,
+                    p2L, perkTop, p2R, perkBot, exBounds
+                ).takeIf { it.validSamples >= 8 }
             }
         }
 
@@ -179,7 +273,10 @@ object HudVisualScanner {
             boosterTierHint = tierHint,
             perk1Available = perk1Avail,
             perk2Available = perk2Avail,
-            hasBottomTrayVisible = trayVisible
+            hasBottomTrayVisible = trayVisible,
+            boosterIconSig = boosterIconSig,
+            perk1IconSig = perk1IconSig,
+            perk2IconSig = perk2IconSig
         )
     }
 
@@ -333,9 +430,11 @@ object HudVisualScanner {
 
         val cols = 16
         val colW = ((x1 - x0) / cols.toFloat()).coerceAtLeast(1f)
-        var filledCols = 0
         var activeCols = 0
         var goldGlowCols = 0
+        var contiguousPrefix = 0
+        var gapUsed = false
+        var stopped = false
         val stepY = maxOf(1, (y1 - y0) / 8)
 
         for (c in 0 until cols) {
@@ -353,13 +452,34 @@ object HudVisualScanner {
             }
             if (samples > 0) {
                 activeCols++
-                if (blueHits * 3 >= samples) filledCols++
-                if (goldHits * 3 >= samples) goldGlowCols++
+                val isBlue = blueHits * 3 >= samples
+                val isGold = goldHits * 3 >= samples
+                if (isGold) goldGlowCols++
+                if (!stopped) {
+                    if (isBlue || isGold) {
+                        contiguousPrefix++
+                        gapUsed = false
+                    } else if (!gapUsed && contiguousPrefix > 0) {
+                        gapUsed = true
+                    } else {
+                        stopped = true
+                    }
+                }
             }
         }
-        val ratio = if (activeCols == 0) 0f else (filledCols.toFloat() / activeCols).coerceIn(0f, 1f)
+        val ratio = if (activeCols == 0) 0f else (contiguousPrefix.toFloat() / activeCols).coerceIn(0f, 1f)
         val readyGlow = (activeCols >= 6 && (goldGlowCols.toFloat() / activeCols) >= 0.45f) || ratio >= 0.90f
         return ChargeBarScan(ratio, readyGlow)
+    }
+
+    private fun classifyPerkSlotAvailability(stats: RegionStats): Boolean? {
+        if (stats.sampleCount < 6) return null
+        if (stats.meanSaturation >= 0.20f && stats.vibrantOrBrightRatio >= 0.14f) return true
+        // Blank black shadow/loading tray -> uncertain (null) rather than latching "Used"
+        if (stats.meanValue < 0.14f || (stats.meanValue < 0.22f && stats.meanSaturation < 0.08f)) return null
+        // Clear dimmed greyed socket -> Used (false)
+        if (stats.meanValue >= 0.15f && stats.vibrantOrBrightRatio < 0.12f) return false
+        return null
     }
 
     private fun classifyTierFromTrayStats(stats: RegionStats): BoosterTier? {
@@ -385,7 +505,8 @@ object HudVisualScanner {
         top: Int,
         right: Int,
         bottom: Int,
-        exBounds: IntArray
+        exBounds: IntArray,
+        isColorBlindAssist: Boolean = false
     ): PieceColor? {
         val x0 = left.coerceIn(0, w - 1)
         val x1 = right.coerceIn(x0 + 1, w)
@@ -394,6 +515,11 @@ object HudVisualScanner {
         val stepX = maxOf(1, (x1 - x0) / 14)
         val stepY = maxOf(1, (y1 - y0) / 6)
 
+        val protos = if (isColorBlindAssist) {
+            HsvClassifier.DEFAULT_ASSIST_PROTOTYPES
+        } else {
+            HsvClassifier.DEFAULT_NORMAL_PROTOTYPES
+        }
         val counts = IntArray(PieceColor.entries.size)
         var total = 0
         for (y in y0 until y1 step stepY) {
@@ -406,7 +532,7 @@ object HudVisualScanner {
                         val res = HsvClassifier.classify(
                             hsv = HsvColor(hh, ss, vv),
                             activePalette = PieceColor.PALETTE_6,
-                            prototypes = HsvClassifier.DEFAULT_NORMAL_PROTOTYPES,
+                            prototypes = protos,
                             confidenceThreshold = 0.74f
                         )
                         val c = res.color

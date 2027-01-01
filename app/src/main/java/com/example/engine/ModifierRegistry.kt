@@ -321,6 +321,35 @@ object ModifierRegistry {
             reasons += "Showdown: papan independen"
         }
 
+        if (ModifierId.ZANY_ZAPPERS in strategy.effectiveModifiers) {
+            val zapTriggered = sim.triggeredSpecials.count {
+                it == com.example.model.SpecialType.ZAPPER || it == com.example.model.SpecialType.CROSSHAIR
+            }
+            if (zapTriggered > 0) delta += zapTriggered * 4.5
+        }
+        if (com.example.model.PermanentMutation.BOMBS_ON_REFILL in params.activeMutations) {
+            val bombEv = sim.bombsOnRefillSpawned * 10.0 + if (sim.bombsOnRefillSpawned == 0 && sim.destroyedCount >= 5) 4.0 else 0.0
+            delta += bombEv
+            reasons += "Mutasi Bombs on Refill (peluang bomb)"
+        }
+        if (com.example.model.PermanentMutation.COLOR_SPAWN_SPECIAL in params.activeMutations) {
+            if (sim.colorSpawnSpecialsCreated > 0) {
+                delta += sim.colorSpawnSpecialsCreated * 9.0
+                reasons += "Mutasi Warna→Special (+${sim.colorSpawnSpecialsCreated} arrow)"
+            }
+        }
+        if (strategy.fireworksFestivalEnabled && sim.createdSpecials.isNotEmpty()) {
+            delta += sim.createdSpecials.size * 3.5
+            reasons += "Fireworks Festival: nilai special naik"
+        }
+        if (strategy.gemGrabEnabled && sim.cascadeWaves >= 2) {
+            delta += 4.5
+            reasons += "Gem Grab: cascade isi peti permata"
+        }
+        if (strategy.bullseyeBashEnabled && (sim.createdSpecials.isNotEmpty() || sim.directPoints >= 12)) {
+            delta += 3.0
+        }
+
         // Timer-vs-animation penalty strictly differentiates Standard PvP vs Party/Rumble/Showdown vs Cosmic
         val timeLeft = if (strategy.effectiveModeId == "cosmic_rush") params.oxygenSeconds else params.turnSecondsRemaining
         if (strategy.timerRule == TimerPauseRule.RUNS_DURING_ANIMATION && timeLeft != null && timeLeft <= 12) {

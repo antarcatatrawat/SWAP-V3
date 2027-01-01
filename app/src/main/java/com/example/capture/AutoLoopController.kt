@@ -538,6 +538,9 @@ class AutoLoopController(
     ): Boolean {
         val baseline = preResetScoreBaseline ?: lastObservedScore
         val isScoreDrop = baseline >= 100 && currentScore < baseline / 3
+        val isSuffixClip = isScoreDrop && currentScore >= 50 &&
+            baseline.toString().endsWith(currentScore.toString())
+        val requiredConfirmCount = if (isSuffixClip) 3 else 2
         val scoreResetConfirmed: Boolean
         if (isScoreDrop) {
             if (preResetScoreBaseline == null) {
@@ -546,7 +549,7 @@ class AutoLoopController(
             if (allowScoreResetIncrement) {
                 consecutiveScoreResetCount++
             }
-            scoreResetConfirmed = consecutiveScoreResetCount >= 2
+            scoreResetConfirmed = consecutiveScoreResetCount >= requiredConfirmCount
         } else {
             consecutiveScoreResetCount = 0
             preResetScoreBaseline = null

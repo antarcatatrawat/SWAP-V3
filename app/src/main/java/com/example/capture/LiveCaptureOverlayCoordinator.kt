@@ -21,8 +21,11 @@ import com.example.engine.RefillDistribution
 import com.example.model.CalibrationStore
 import com.example.model.CellContent
 import com.example.model.CellCoord
+import com.example.model.CellPatchSample
 import com.example.model.HapticCue
+import com.example.model.LocalTrainingDatasetStore
 import com.example.model.PieceColor
+import com.example.vision.HsvClassifier
 import com.example.vision.NormalizedRoi
 import com.example.vision.OnlineCalibrator
 import kotlinx.coroutines.CoroutineScope
@@ -36,7 +39,8 @@ import kotlinx.coroutines.launch
 internal class LiveCaptureOverlayCoordinator(
     private val context: Context,
     private val windowManager: WindowManager,
-    private val store: CalibrationStore
+    private val store: CalibrationStore,
+    private val datasetStore: LocalTrainingDatasetStore = LocalTrainingDatasetStore(context)
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -291,11 +295,38 @@ internal class LiveCaptureOverlayCoordinator(
         val effectiveMode = st.modeClassification?.mode ?: cfg.mode
         scope.launch(Dispatchers.Default) {
             if (detail != null) {
-                onlineCalibrator.learnFromUserCorrection(st.activeProfile, correctedColor, detail.sampledHsv)
-                store.update { snap ->
+                onlineCalibrator.learnFromUserCorrection(st.activeProfile, correctedColor, detail.wbCorrectedHsv)
+                val updatedSnap = store.update { snap ->
                     snap.copy(
                         normalPrototypes = onlineCalibrator.normalPrototypes(),
-                        assistPrototypes = onlineCalibrator.assistPrototypes()
+                        assistPrototypes = onlineCalibrator.assistPrototypes(),
+                        manualCorrectedNormal = onlineCalibrator.manualCorrectedNormalColors(),
+                        manualCorrectedAssist = onlineCalibrator.manualCorrectedAssistColors()
+                    )
+                }
+                if (updatedSnap.optInLocalDatasetLogging) {
+                    val predColor = when (val c = detail.content) {
+                        is CellContent.ColorPiece -> c.color
+                        is CellContent.SpecialPiece -> c.baseColor
+                        else -> null
+                    }
+                    datasetStore.recordCellCorrection(
+                        sample = CellPatchSample(
+                            timestampMs = System.currentTimeMillis(),
+                            profile = st.activeProfile.name,
+                            row = coord.row,
+                            col = coord.col,
+                            rows = board.rows,
+                            cols = board.cols,
+                            rawHsv = detail.sampledHsv,
+                            wbCorrectedHsv = detail.wbCorrectedHsv,
+                            patchLab = HsvClassifier.hsvToLab(detail.wbCorrectedHsv),
+                            predictedColor = predColor,
+                            predictedConfidence = detail.confidence,
+                            secondMargin = detail.secondMargin,
+                            correctedColor = correctedColor
+                        ),
+                        optInEnabled = true
                     )
                 }
                 LiveCaptureSessionBus.notifyCalibrationChanged()

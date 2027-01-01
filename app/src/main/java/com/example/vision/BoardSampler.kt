@@ -1,6 +1,7 @@
 package com.example.vision
 
 import com.example.model.BoardState
+import com.example.model.CellBelief
 import com.example.model.CellContent
 import com.example.model.CellCoord
 import com.example.model.ColorBlindAssistOption
@@ -85,7 +86,8 @@ data class SampledCellInfo(
     val content: CellContent,
     val confidence: Float,
     val sampledHsv: HsvColor,
-    val secondMargin: Float = 0f
+    val secondMargin: Float = 0f,
+    val wbCorrectedHsv: HsvColor = sampledHsv
 )
 
 data class BoardAnalysisResult(
@@ -97,6 +99,52 @@ data class BoardAnalysisResult(
     val detectedMushroomsCount: Int = 0,
     val detectedSpecialsCount: Int = 0
 )
+
+/**
+ * Per-cell temporal CIE Lab exponential moving average (EMA) that stabilizes subtle frame-to-frame
+ * shimmer while instantly snapping whenever a cell shifts by > [snapDeltaE2000] (swap/cascade).
+ */
+class TemporalLabEma(
+    private val alpha: Float = 0.38f,
+    private val snapDeltaE2000: Float = 20f
+) {
+    private var lastRows = 0
+    private var lastCols = 0
+    private var cells: Array<LabColor?> = emptyArray()
+
+    @Synchronized
+    fun reset() {
+        lastRows = 0
+        lastCols = 0
+        cells = emptyArray()
+    }
+
+    @Synchronized
+    fun filterHsv(rows: Int, cols: Int, r: Int, c: Int, rawHsv: HsvColor): HsvColor {
+        if (rows <= 0 || cols <= 0 || r !in 0 until rows || c !in 0 until cols || rawHsv.v < 0.20f) {
+            return rawHsv
+        }
+        if (rows != lastRows || cols != lastCols || cells.size != rows * cols) {
+            lastRows = rows
+            lastCols = cols
+            cells = arrayOfNulls(rows * cols)
+        }
+        val idx = r * cols + c
+        val rawLab = HsvClassifier.hsvToLab(rawHsv)
+        val prev = cells[idx]
+        if (prev == null || HsvClassifier.deltaE2000(prev, rawLab) > snapDeltaE2000) {
+            cells[idx] = rawLab
+            return rawHsv
+        }
+        val blended = LabColor(
+            l = prev.l * (1f - alpha) + rawLab.l * alpha,
+            a = prev.a * (1f - alpha) + rawLab.a * alpha,
+            b = prev.b * (1f - alpha) + rawLab.b * alpha
+        )
+        cells[idx] = blended
+        return HsvClassifier.labToHsv(blended)
+    }
+}
 
 object BoardSampler {
 
@@ -117,7 +165,9 @@ object BoardSampler {
         detectMushrooms: Boolean = false,
         excludeRects: List<NormalizedRoi> = emptyList(),
         enableFrozenFeudDetection: Boolean = false,
-        enableAdaptiveLab: Boolean = true
+        enableAdaptiveLab: Boolean = true,
+        temporalEma: TemporalLabEma? = null,
+        colorVarianceScales: Map<PieceColor, Float>? = null
     ): BoardAnalysisResult {
         if (imageWidth <= 0 || imageHeight <= 0 || rows <= 0 || cols <= 0 || argbPixels.size < imageWidth * imageHeight) {
             val safeRows = maxOf(1, rows)
@@ -181,6 +231,7 @@ object BoardSampler {
 
                 var ringCount = 0
                 var patchCount = 0
+                var cellBorderCount = 0
                 val step = maxOf(1, minOf(cw, ch) / 10)
                 for (y in cTop until minOf(imageHeight, cTop + ch) step step) {
                     val rowOff = y * imageWidth
@@ -195,12 +246,13 @@ object BoardSampler {
                             if (patchCount == patchBuf.size) patchBuf = patchBuf.copyOf(patchBuf.size * 2)
                             patchBuf[patchCount++] = px
                         }
-                        if (distNorm > 0.85f && borderLumaCount < 120) {
+                        if (distNorm > 0.85f && cellBorderCount < 5) {
                             val pr = (px shr 16) and 0xFF
                             val pg = (px shr 8) and 0xFF
                             val pb = px and 0xFF
                             borderLumaSum += maxOf(pr, maxOf(pg, pb)) / 255f
                             borderLumaCount++
+                            cellBorderCount++
                         }
                     }
                 }
@@ -211,17 +263,32 @@ object BoardSampler {
                     scratchV = FloatArray(maxNeed)
                     scratchRel = FloatArray(maxNeed)
                 }
-                ringHsvList += HsvClassifier.medianHsv(ringBuf, ringCount, scratchH, scratchS, scratchV, scratchRel)
-                patchHsvList += HsvClassifier.medianHsv(patchBuf, patchCount, scratchH, scratchS, scratchV, scratchRel)
+                val rawRing = if (ringCount >= 4) {
+                    HsvClassifier.geometricMedianHsv(ringBuf, ringCount)
+                } else {
+                    HsvClassifier.medianHsv(ringBuf, ringCount, scratchH, scratchS, scratchV, scratchRel)
+                }
+                ringHsvList += temporalEma?.filterHsv(rows, cols, r, c, rawRing) ?: rawRing
+                patchHsvList += if (patchCount >= 4) {
+                    HsvClassifier.geometricMedianHsv(patchBuf, patchCount)
+                } else {
+                    HsvClassifier.medianHsv(patchBuf, patchCount, scratchH, scratchS, scratchV, scratchRel)
+                }
             }
         }
 
-        // Gentle brightness compensation for dimmed displays / dark skins or washed-out bright arenas
+        // Continuous piecewise-linear brightness compensation for dimmed displays or washed-out bright arenas
         val brightnessScale = if (borderLumaCount > 0) {
             val avgV = borderLumaSum / borderLumaCount
             when {
-                avgV in 0.05f..0.30f -> 1.10f
-                avgV > 0.78f -> 0.95f
+                avgV in 0.05f..0.42f -> {
+                    val t = ((0.42f - avgV) / 0.37f).coerceIn(0f, 1f)
+                    1.0f + t * 0.12f
+                }
+                avgV > 0.72f -> {
+                    val t = ((avgV - 0.72f) / 0.23f).coerceIn(0f, 1f)
+                    1.0f - t * 0.06f
+                }
                 else -> 1.0f
             }
         } else 1.0f
@@ -246,13 +313,15 @@ object BoardSampler {
         for (r in 0 until rows) {
             for (c in 0 until cols) {
                 val idx = r * cols + c
-                val ring = HsvClassifier.classify(
+                val ring = HsvClassifier.classifyWithBelief(
                     ringHsvList[idx], activePalette, protos, confidenceThreshold, brightnessScale,
-                    labPrototypes = adaptedLabProtos, wbShiftLab = wbShiftLab
+                    labPrototypes = adaptedLabProtos, wbShiftLab = wbShiftLab,
+                    colorVarianceScales = colorVarianceScales
                 )
-                val patch = HsvClassifier.classify(
+                val patch = HsvClassifier.classifyWithBelief(
                     patchHsvList[idx], activePalette, protos, confidenceThreshold, brightnessScale,
-                    labPrototypes = adaptedLabProtos, wbShiftLab = wbShiftLab
+                    labPrototypes = adaptedLabProtos, wbShiftLab = wbShiftLab,
+                    colorVarianceScales = colorVarianceScales
                 )
 
                 val agreedColor: PieceColor?
@@ -277,12 +346,21 @@ object BoardSampler {
                         finalMargin = patch.secondMargin
                     }
                     ring.color != null && patch.color != null && ring.color != patch.color -> {
-                        // Strong center occlusion/symbol (or unclassified special icon) over distinct base ring
+                        // Strong center occlusion/symbol vs decisive clean center override (when ring hit neighbor glare)
                         centerDisagreement = patch.confidence >= confidenceThreshold
-                        val ringConfidence = ring.confidence * 0.92f
-                        agreedColor = if (ringConfidence >= (confidenceThreshold - 0.08f)) ring.color else null
-                        finalConf = ringConfidence
-                        finalMargin = ring.secondMargin
+                        if (patch.confidence >= confidenceThreshold + 0.05f &&
+                            (patch.confidence - ring.confidence) >= 0.15f &&
+                            patch.secondMargin >= ring.secondMargin
+                        ) {
+                            agreedColor = patch.color
+                            finalConf = (patch.confidence * 0.90f).coerceIn(0f, 1f)
+                            finalMargin = patch.secondMargin
+                        } else {
+                            val ringConfidence = ring.confidence * 0.92f
+                            agreedColor = if (ringConfidence >= (confidenceThreshold - 0.08f)) ring.color else null
+                            finalConf = ringConfidence
+                            finalMargin = ring.secondMargin
+                        }
                     }
                     else -> {
                         agreedColor = null
@@ -319,6 +397,19 @@ object BoardSampler {
                 val special = if (enableSpecialDetector) tileResult.special else SpecialDetection(null, 0f)
                 val blocker = tileResult.blocker
                 val adjustedConf = if (tileResult.blockerUncertain) (finalConf * 0.85f) else finalConf
+                val baseColorBelief = if (patch.color != null && patch.color == agreedColor && patch.confidence > ring.confidence) {
+                    patch.belief
+                } else {
+                    ring.belief
+                }
+                val cellBelief = CellBelief(
+                    topColor = baseColorBelief.topColor,
+                    topProb = baseColorBelief.topProb,
+                    runnerUpColor = baseColorBelief.runnerUpColor,
+                    runnerUpProb = baseColorBelief.runnerUpProb,
+                    topSpecial = special.type,
+                    specialProb = if (special.type != null) special.confidence else 0f
+                )
 
                 val content = when {
                     special.type != null && special.confidence >= 0.72f -> {
@@ -326,7 +417,8 @@ object BoardSampler {
                             type = special.type,
                             baseColor = agreedColor,
                             blocker = blocker,
-                            confidence = if (tileResult.blockerUncertain) special.confidence * 0.90f else special.confidence
+                            confidence = if (tileResult.blockerUncertain) special.confidence * 0.90f else special.confidence,
+                            belief = cellBelief
                         )
                     }
                     agreedColor != null -> {
@@ -342,10 +434,32 @@ object BoardSampler {
                             uncertainKind = tileResult.blockerUncertain ||
                                 centerDisagreement ||
                                 adjustedConf < effectiveUncertainThreshold ||
-                                finalMargin < 0.06f
+                                finalMargin < 0.06f,
+                            belief = cellBelief
+                        )
+                    }
+                    !blocker.isNone -> {
+                        val fallbackColor = HsvClassifier.classify(
+                            ringHsvList[idx], activePalette, protos, 0f, brightnessScale,
+                            labPrototypes = adaptedLabProtos, wbShiftLab = wbShiftLab,
+                            colorVarianceScales = colorVarianceScales
+                        ).color ?: activePalette.firstOrNull() ?: PieceColor.RED
+                        CellContent.ColorPiece(
+                            color = fallbackColor,
+                            blocker = blocker,
+                            confidence = tileResult.blockerConfidence.coerceIn(0.40f, 0.65f),
+                            uncertainKind = true,
+                            belief = cellBelief
                         )
                     }
                     else -> CellContent.Unknown
+                }
+
+                val wbCorrectedHsv = if (wbShiftLab != null) {
+                    val rawLab = HsvClassifier.hsvToLab(ringHsvList[idx])
+                    HsvClassifier.labToHsv(LabColor(rawLab.l, rawLab.a - wbShiftLab.first, rawLab.b - wbShiftLab.second))
+                } else {
+                    ringHsvList[idx]
                 }
 
                 cells += content
@@ -354,7 +468,8 @@ object BoardSampler {
                     content = content,
                     confidence = adjustedConf,
                     sampledHsv = ringHsvList[idx],
-                    secondMargin = finalMargin
+                    secondMargin = finalMargin,
+                    wbCorrectedHsv = wbCorrectedHsv
                 )
             }
         }
@@ -377,7 +492,8 @@ object BoardSampler {
                 else -> {}
             }
         }
-        val distinctColors = colorHistogram.count { it.value >= 2 }
+        val totalConfidentTiles = colorHistogram.values.sum()
+        val distinctColors = if (totalConfidentTiles >= 20) colorHistogram.count { it.value >= 2 } else 0
 
         return BoardAnalysisResult(
             board = board,

@@ -80,27 +80,40 @@ object PipReader {
         argbPixels: IntArray,
         imageWidth: Int,
         imageHeight: Int,
-        roi: NormalizedRoi
+        roi: NormalizedRoi,
+        excludeRects: List<NormalizedRoi> = emptyList()
     ): NormalizedPipStrip? {
         if (imageWidth < 60 || imageHeight < 80) return null
 
+        val exBounds = toFlatPixelBounds(excludeRects.filter { it.isValidExclude() }, imageWidth, imageHeight)
         val topBandEnd = ((roi.top - 0.01f) * imageHeight).toInt().coerceIn(0, imageHeight - 1)
         val topBandStart = ((roi.top - 0.24f) * imageHeight).toInt().coerceIn((imageHeight * 0.03f).toInt(), topBandEnd)
 
-        // Priority 1: Scan strictly the Match Masters HUD strip just above the board ROI (where cyan/gold move pips live, right above Time Left)
+        // Priority 1: Scan strictly the Match Masters HUD strip just above the board ROI
         val candidatesNearTop = if (topBandEnd - topBandStart > imageHeight * 0.04f) {
-            findBrightDotsInBand(argbPixels, imageWidth, imageHeight, topBandStart, topBandEnd)
+            findBrightDotsInBand(argbPixels, imageWidth, imageHeight, topBandStart, topBandEnd, exBounds)
         } else emptyList()
         val bestNearTop = selectPitchConsistentChain(candidatesNearTop, imageWidth, imageHeight, preferBottomY = true)
 
         val chosen = if (bestNearTop != null) {
             bestNearTop
         } else {
-            // Fallback: scan full top band above ROI (for modes where move pips sit higher up)
+            // Fallback 1: scan full top band above ROI
             val candidatesTop = if (topBandEnd > imageHeight * 0.06f) {
-                findBrightDotsInBand(argbPixels, imageWidth, imageHeight, (imageHeight * 0.03f).toInt(), topBandEnd)
+                findBrightDotsInBand(argbPixels, imageWidth, imageHeight, (imageHeight * 0.03f).toInt(), topBandEnd, exBounds)
             } else emptyList()
-            selectPitchConsistentChain(candidatesTop, imageWidth, imageHeight, preferBottomY = true)
+            val bestTop = selectPitchConsistentChain(candidatesTop, imageWidth, imageHeight, preferBottomY = true)
+            if (bestTop != null) {
+                bestTop
+            } else {
+                // Fallback 2: bottom band below ROI
+                val botBandStart = ((roi.bottom + 0.01f) * imageHeight).toInt().coerceIn(0, imageHeight - 1)
+                val botBandEnd = (imageHeight * 0.94f).toInt().coerceIn(botBandStart, imageHeight - 1)
+                val candidatesBot = if (botBandEnd - botBandStart > imageHeight * 0.04f) {
+                    findBrightDotsInBand(argbPixels, imageWidth, imageHeight, botBandStart, botBandEnd, exBounds)
+                } else emptyList()
+                selectPitchConsistentChain(candidatesBot, imageWidth, imageHeight, preferBottomY = false)
+            }
         } ?: return null
 
         val sorted = chosen.sortedBy { it.x }
@@ -128,15 +141,51 @@ object PipReader {
         argbPixels: IntArray,
         imageWidth: Int,
         imageHeight: Int,
-        strip: NormalizedPipStrip
+        strip: NormalizedPipStrip,
+        excludeRects: List<NormalizedRoi> = emptyList()
     ): PipReading {
         if (imageWidth <= 0 || imageHeight <= 0 || strip.totalSlots <= 0 || argbPixels.size < imageWidth * imageHeight) {
             val count = maxOf(1, strip.totalSlots)
             return PipReading(0, count, 0f, List(count) { false })
         }
+        val exBounds = toFlatPixelBounds(excludeRects.filter { it.isValidExclude() }, imageWidth, imageHeight)
         val radiusPx = (strip.dotRadiusFrac * imageWidth * 0.72f).toInt().coerceIn(2, 22)
+
+        // Pass 1: find dominant colored-active pip hue across all slots to reject off-hue HUD icons
+        var stripHueSin = 0.0
+        var stripHueCos = 0.0
+        var stripColoredCount = 0
+        for (i in 0 until strip.totalSlots) {
+            val (fx, fy) = strip.dotCenter(i)
+            val cx = (fx * imageWidth).toInt().coerceIn(0, imageWidth - 1)
+            val cy = (fy * imageHeight).toInt().coerceIn(0, imageHeight - 1)
+            for (dy in -radiusPx..radiusPx step max(1, radiusPx / 3)) {
+                val y = cy + dy
+                if (y !in 0 until imageHeight) continue
+                val rowOff = y * imageWidth
+                for (dx in -radiusPx..radiusPx step max(1, radiusPx / 3)) {
+                    val x = cx + dx
+                    if (x !in 0 until imageWidth) continue
+                    if (hypot(dx.toFloat(), dy.toFloat()) > radiusPx) continue
+                    if (exBounds.isNotEmpty() && isExcludedPixel(x, y, exBounds)) continue
+                    val hsv = HsvClassifier.rgbToHsv(argbPixels[rowOff + x])
+                    if (isColoredActivePipPixel(hsv)) {
+                        val rad = Math.toRadians(hsv.h.toDouble())
+                        stripHueSin += kotlin.math.sin(rad)
+                        stripHueCos += kotlin.math.cos(rad)
+                        stripColoredCount++
+                    }
+                }
+            }
+        }
+        val dominantHue = if (stripColoredCount >= 4) {
+            val deg = Math.toDegrees(kotlin.math.atan2(stripHueSin, stripHueCos)).toFloat()
+            if (deg < 0f) deg + 360f else deg
+        } else null
+
         val slotFilled = ArrayList<Boolean>(strip.totalSlots)
         val slotScores = ArrayList<Float>(strip.totalSlots)
+        var validSampleSlots = 0
 
         for (i in 0 until strip.totalSlots) {
             val (fx, fy) = strip.dotCenter(i)
@@ -144,6 +193,7 @@ object PipReader {
             val cy = (fy * imageHeight).toInt().coerceIn(0, imageHeight - 1)
 
             var coloredActiveSamples = 0
+            var offHueActiveSamples = 0
             var whiteCoreSamples = 0
             var totalSamples = 0
             for (dy in -radiusPx..radiusPx step max(1, radiusPx / 3)) {
@@ -154,16 +204,24 @@ object PipReader {
                     val x = cx + dx
                     if (x !in 0 until imageWidth) continue
                     if (hypot(dx.toFloat(), dy.toFloat()) > radiusPx) continue
+                    if (exBounds.isNotEmpty() && isExcludedPixel(x, y, exBounds)) continue
                     val hsv = HsvClassifier.rgbToHsv(argbPixels[rowOff + x])
                     when {
-                        isColoredActivePipPixel(hsv) -> coloredActiveSamples++
+                        isColoredActivePipPixel(hsv) -> {
+                            if (dominantHue == null || angularHueDiff(hsv.h, dominantHue) <= 55f) {
+                                coloredActiveSamples++
+                            } else {
+                                offHueActiveSamples++
+                            }
+                        }
                         isWhiteCorePipPixel(hsv) -> whiteCoreSamples++
                     }
                     totalSamples++
                 }
             }
-            // Only credit bright white core glow when accompanied by a colored pip rim/halo;
-            // bare flat white text or flash glare must not read as an active pip.
+            if (totalSamples > 0) validSampleSlots++
+            // Only credit bright white core glow when accompanied by a dominant-hue colored pip rim/halo;
+            // bare flat white text or flash glare or mismatched-hue icons must not read as active.
             val hasColoredHalo = totalSamples > 0 &&
                 coloredActiveSamples >= 1 &&
                 coloredActiveSamples.toFloat() / totalSamples >= 0.08f
@@ -173,18 +231,24 @@ object PipReader {
                 coloredActiveSamples
             }
             val ratio = if (totalSamples > 0) effectiveActiveSamples.toFloat() / totalSamples else 0f
-            val filled = ratio >= 0.34f
+            val mostlyOffHue = offHueActiveSamples > coloredActiveSamples * 2
+            val filled = !mostlyOffHue && ratio >= 0.34f
             slotFilled += filled
-            // Margin from decision boundary expresses confidence; penalize white-only ambiguity
             val whiteOnlyGlare = !hasColoredHalo && totalSamples > 0 &&
                 whiteCoreSamples.toFloat() / totalSamples >= 0.30f
             val rawMargin = abs(ratio - 0.34f).coerceAtMost(0.4f) / 0.4f
-            slotScores += if (whiteOnlyGlare) rawMargin * 0.35f else rawMargin
+            slotScores += when {
+                totalSamples == 0 -> 0f
+                mostlyOffHue -> rawMargin * 0.25f
+                whiteOnlyGlare -> rawMargin * 0.35f
+                else -> rawMargin
+            }
         }
 
         val filledCount = slotFilled.count { it }
-        val avgConf = if (slotScores.isNotEmpty()) {
-            (0.55f + 0.45f * slotScores.average().toFloat()).coerceIn(0f, 1f)
+        val avgConf = if (validSampleSlots > 0 && slotScores.isNotEmpty()) {
+            val coverage = validSampleSlots.toFloat() / strip.totalSlots.coerceAtLeast(1)
+            ((0.55f + 0.45f * slotScores.average().toFloat()) * coverage).coerceIn(0f, 1f)
         } else 0f
 
         return PipReading(
@@ -215,7 +279,8 @@ object PipReader {
         w: Int,
         h: Int,
         yStart: Int,
-        yEnd: Int
+        yEnd: Int,
+        exBounds: IntArray = IntArray(0)
     ): List<CandidateDot> {
         val stepX = max(2, w / 140)
         val stepY = max(2, h / 260)
@@ -225,6 +290,7 @@ object PipReader {
         for (y in yStart until yEnd step stepY) {
             val rowOff = y * w
             for (x in (w * 0.05f).toInt() until (w * 0.95f).toInt() step stepX) {
+                if (exBounds.isNotEmpty() && isExcludedPixel(x, y, exBounds)) continue
                 val key = (y.toLong() shl 20) or x.toLong()
                 if (key in visited) continue
                 val hsv = HsvClassifier.rgbToHsv(argbPixels[rowOff + x])
@@ -267,6 +333,7 @@ object PipReader {
                         val nx = cx + dx
                         val ny = cy + dy
                         if (nx !in 0 until w || ny !in yStart until yEnd) continue
+                        if (exBounds.isNotEmpty() && isExcludedPixel(nx, ny, exBounds)) continue
                         val nk = (ny.toLong() shl 20) or nx.toLong()
                         if (nk in visited) continue
                         val nhsv = HsvClassifier.rgbToHsv(argbPixels[ny * w + nx])
@@ -311,10 +378,35 @@ object PipReader {
         return dots
     }
 
+    private fun toFlatPixelBounds(excludes: List<NormalizedRoi>, w: Int, h: Int): IntArray {
+        if (excludes.isEmpty()) return IntArray(0)
+        val out = IntArray(excludes.size * 4)
+        for (i in excludes.indices) {
+            val r = excludes[i]
+            val base = i * 4
+            out[base] = (r.left * w).toInt()
+            out[base + 1] = (r.top * h).toInt()
+            out[base + 2] = (r.right * w).toInt()
+            out[base + 3] = (r.bottom * h).toInt()
+        }
+        return out
+    }
+
+    private fun isExcludedPixel(x: Int, y: Int, flatBounds: IntArray): Boolean {
+        var i = 0
+        while (i < flatBounds.size) {
+            if (x in flatBounds[i]..flatBounds[i + 2] && y in flatBounds[i + 1]..flatBounds[i + 3]) return true
+            i += 4
+        }
+        return false
+    }
+
     private fun isCandidateSocketPixel(hsv: HsvColor): Boolean {
         if (isColoredActivePipPixel(hsv)) return true
-        // Empty dimmed socket inside golden/metallic rim or neutral dark ring
-        return hsv.h in 25f..60f && hsv.s in 0.20f..0.60f && hsv.v in 0.25f..0.62f
+        // Empty dimmed socket inside golden/metallic rim or neutral dark-gray empty ring
+        val isAmberRim = hsv.h in 25f..60f && hsv.s in 0.20f..0.60f && hsv.v in 0.25f..0.62f
+        val isNeutralEmptySocket = hsv.s < 0.20f && hsv.v in 0.16f..0.48f
+        return isAmberRim || isNeutralEmptySocket
     }
 
     private fun angularHueDiff(a: Float, b: Float): Float {

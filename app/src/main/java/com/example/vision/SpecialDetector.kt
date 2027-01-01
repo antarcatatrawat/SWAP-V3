@@ -22,6 +22,23 @@ object SpecialDetector {
         activeClassifier = classifier
     }
 
+    fun setNeuralBackend(backend: Int8TileModelBackend, useEnsembleCrossCheck: Boolean = true) {
+        val neural = Int8TileClassifierPlugin(backend = backend)
+        activeClassifier = if (useEnsembleCrossCheck) {
+            EnsembleTileClassifier(primary = neural, secondary = StructuralShapeTileChecker())
+        } else {
+            neural
+        }
+    }
+
+    fun enableEnsembleCrossCheck(enabled: Boolean = true) {
+        activeClassifier = if (enabled) {
+            EnsembleTileClassifier(primary = TemplateEdgeTileClassifier(), secondary = StructuralShapeTileChecker())
+        } else {
+            TemplateEdgeTileClassifier()
+        }
+    }
+
     fun resetToDefaultClassifier() {
         activeClassifier = TemplateEdgeTileClassifier()
     }
