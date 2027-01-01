@@ -1,0 +1,6 @@
+{
+  "name": "Match Masters Advisor",
+  "description": "Offline read-only tactical overlay advisor for Match Masters with auto mode and loadout detection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

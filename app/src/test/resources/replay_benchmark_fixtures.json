@@ -1,0 +1,294 @@
+{
+  "version": 1,
+  "description": "Offline replay accuracy benchmark fixtures (18 scenarios, zero network/cloud dependency)",
+  "scenarios": [
+    {
+      "id": "pvp_2pip_strip",
+      "category": "move_count",
+      "totalSlots": 2,
+      "activeSlots": 2,
+      "expectedMoves": 2
+    },
+    {
+      "id": "tricky_triples_3pip_strip",
+      "category": "move_count",
+      "totalSlots": 3,
+      "activeSlots": 2,
+      "expectedMoves": 2
+    },
+    {
+      "id": "score_rally_checkpoint_cap",
+      "category": "engine_eval",
+      "mode": "SCORE_RALLY",
+      "rows": 5,
+      "cols": 5,
+      "currentScore": 480,
+      "targetScore": 500,
+      "movesRemaining": 3,
+      "grid": [
+        "R G Y O P",
+        "G LT BM R G",
+        "Y O P G R",
+        "O P R Y G",
+        "P R G O Y"
+      ],
+      "expectedTopSwap": [1, 1, 1, 2],
+      "requireTop1Combo": true,
+      "expectEarlyExit": false
+    },
+    {
+      "id": "frozen_feud_thaw_only",
+      "category": "simulation",
+      "mode": "SCORE_RALLY",
+      "officialModeId": "frozen_feud",
+      "rows": 5,
+      "cols": 5,
+      "grid": [
+        "R G Y P O",
+        "Y P O R G",
+        "O R Y G P",
+        "R G R R O",
+        "P O G Y R"
+      ],
+      "blockers": [
+        { "row": 2, "col": 2, "frozen": true }
+      ],
+      "swap": [3, 0, 3, 1],
+      "expectedThawedFrozen": 1,
+      "expectedPreservedCoord": [2, 2],
+      "expectedGuaranteedWaves": 1
+    },
+    {
+      "id": "locked_blocker_legal_swap",
+      "category": "blocker_legal_and_sim",
+      "mode": "SCORE_RALLY",
+      "rows": 5,
+      "cols": 5,
+      "grid": [
+        "R G Y P O",
+        "Y P O R G",
+        "O R BM AH P",
+        "P O G Y R",
+        "G Y R B O"
+      ],
+      "blockers": [
+        { "row": 4, "col": 3, "locked": true }
+      ],
+      "illegalSwap": [4, 2, 4, 3],
+      "swap": [2, 2, 2, 3],
+      "expectedMinBlockerHits": 1,
+      "expectedUnlockedCoord": [4, 3]
+    },
+    {
+      "id": "covered_blocker_gravity_anchor",
+      "category": "blocker_legal_and_sim",
+      "mode": "SCORE_RALLY",
+      "rows": 5,
+      "cols": 5,
+      "grid": [
+        "R G G P O",
+        "Y P O R G",
+        "O R P G P",
+        "G R G G O",
+        "P O Y R G"
+      ],
+      "blockers": [
+        { "row": 1, "col": 2, "covered": true }
+      ],
+      "illegalSwap": [1, 1, 1, 2],
+      "swap": [3, 0, 3, 1],
+      "expectedAnchoredCoord": [1, 2],
+      "expectedAboveCoordUnmoved": [0, 2]
+    },
+    {
+      "id": "combo_arrow_arrow",
+      "category": "simulation",
+      "mode": "SCORE_RALLY",
+      "rows": 5,
+      "cols": 5,
+      "grid": [
+        "R G Y P O",
+        "O AH AH G R",
+        "Y P O R G",
+        "G O R Y P",
+        "P Y G O R"
+      ],
+      "swap": [1, 1, 1, 2],
+      "expectedClearedExact": 9,
+      "expectedIsCombo": true
+    },
+    {
+      "id": "combo_bomb_bomb",
+      "category": "simulation",
+      "mode": "SCORE_RALLY",
+      "rows": 5,
+      "cols": 5,
+      "grid": [
+        "R G Y P O",
+        "O G R G Y",
+        "Y BM BM R G",
+        "G O R Y P",
+        "P Y G O R"
+      ],
+      "swap": [2, 1, 2, 2],
+      "expectedClearedExact": 25,
+      "expectedIsCombo": true
+    },
+    {
+      "id": "combo_crosshair_bomb",
+      "category": "simulation",
+      "mode": "SCORE_RALLY",
+      "rows": 6,
+      "cols": 6,
+      "grid": [
+        "R G Y P O B",
+        "G Y P O B R",
+        "Y P CH BM R G",
+        "O B R G Y P",
+        "P O G Y R B",
+        "B R O P G Y"
+      ],
+      "swap": [2, 2, 2, 3],
+      "expectedMinCleared": 27,
+      "expectedIsCombo": true
+    },
+    {
+      "id": "combo_firework_firework",
+      "category": "simulation",
+      "mode": "SCORE_RALLY",
+      "rows": 6,
+      "cols": 6,
+      "grid": [
+        "R G Y P O B",
+        "G Y P O B R",
+        "Y P FW FW R G",
+        "O B R G Y P",
+        "P O G Y R B",
+        "B R O P G Y"
+      ],
+      "swap": [2, 2, 2, 3],
+      "expectedEstimated": true,
+      "expectedIsCombo": true
+    },
+    {
+      "id": "combo_lightning_red_alert",
+      "category": "simulation",
+      "mode": "PVP_DAILY",
+      "modifiers": ["RED_ALERT"],
+      "rows": 6,
+      "cols": 6,
+      "grid": [
+        "B R G Y B R",
+        "G Y B R G Y",
+        "B R LT LT B R",
+        "G Y B R G Y",
+        "B R G Y B R",
+        "G Y B R G Y"
+      ],
+      "swap": [2, 2, 2, 3],
+      "expectedEstimated": true,
+      "expectedChargeUpperGtLower": true,
+      "expectedMinOppRed": 1
+    },
+    {
+      "id": "arrow_h_orientation",
+      "category": "match_orientation",
+      "rows": 5,
+      "cols": 5,
+      "grid": [
+        "R G Y P O",
+        "Y P B R G",
+        "B B G B O",
+        "O R P Y G",
+        "P O R G Y"
+      ],
+      "swap": [1, 2, 2, 2],
+      "expectedSpawnSpecial": "ARROW_H"
+    },
+    {
+      "id": "arrow_v_orientation",
+      "category": "match_orientation",
+      "rows": 5,
+      "cols": 5,
+      "grid": [
+        "R G B P O",
+        "Y P B R G",
+        "O B G Y R",
+        "P O B G Y",
+        "G Y R O P"
+      ],
+      "swap": [2, 1, 2, 2],
+      "expectedSpawnSpecial": "ARROW_V"
+    },
+    {
+      "id": "warm_night_light_board_sampling",
+      "category": "vision_color",
+      "rows": 4,
+      "cols": 4,
+      "warmGainR": 1.12,
+      "warmGainG": 0.99,
+      "warmGainB": 0.80,
+      "expectedColors": [
+        "RED", "GREEN", "BLUE", "YELLOW",
+        "ORANGE", "PURPLE", "RED", "GREEN",
+        "BLUE", "YELLOW", "ORANGE", "PURPLE",
+        "RED", "GREEN", "BLUE", "YELLOW"
+      ],
+      "expectedMaxFalseSpecials": 0
+    },
+    {
+      "id": "special_near_overlay_exclude_rect",
+      "category": "vision_special",
+      "tileSize": 96,
+      "excludeInside": true,
+      "expectedOutsideSpecial": "CROSSHAIR"
+    },
+    {
+      "id": "solo_mode_no_pvp_fallback",
+      "category": "mode_fallback",
+      "userFallbackMode": "SCORE_RALLY",
+      "expectedMode": "SCORE_RALLY"
+    },
+    {
+      "id": "continuous_ev_combo_beats_match4",
+      "category": "engine_eval",
+      "mode": "SCORE_RALLY",
+      "rows": 6,
+      "cols": 6,
+      "currentScore": 0,
+      "targetScore": 500,
+      "movesRemaining": 8,
+      "grid": [
+        "R G B Y O P",
+        "G O P R G Y",
+        "Y LT BM O P R",
+        "O P Y G R G",
+        "B B G B B O",
+        "P R O Y G B"
+      ],
+      "expectedTopSwap": [2, 1, 2, 2],
+      "requireTop1Combo": true
+    },
+    {
+      "id": "pvp_last_move_denial",
+      "category": "engine_eval",
+      "mode": "PVP_DAILY",
+      "movesSource": "PIPS",
+      "rows": 5,
+      "cols": 5,
+      "currentScore": 0,
+      "targetScore": 500,
+      "movesRemaining": 1,
+      "grid": [
+        "R G Y O P",
+        "G LT BM R G",
+        "Y O P G R",
+        "O P R Y G",
+        "P R G O Y"
+      ],
+      "expectedTopSwap": [1, 1, 1, 2],
+      "requireTop1Combo": true,
+      "expectEarlyExit": false
+    }
+  ]
+}

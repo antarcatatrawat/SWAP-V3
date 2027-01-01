@@ -1,0 +1,228 @@
+# Audit Performa, Stabilitas, Fungsi & Tampilan — Match Masters Advisor
+
+- **Tanggal Audit:** 1 Januari 2027
+- **Target:** `com.aistudio.soloadvisor.kqvxmt` (`namespace = "com.example"`)
+- **Repositori Referensi:** `Swap-advice-main` (berdasarkan snapshot kode yang dikirimkan)
+- **Metode:** Audit statis menyeluruh (build Gradle & unit test tidak dieksekusi langsung di lingkungan audit)
+
+> **Cakupan & Batasan Audit**
+> - File yang **tidak termasuk** dalam snapshot kode yang diaudit:
+>   - `app/src/main/AndroidManifest.xml`
+>   - Seluruh `app/src/main/res/**` (`strings.xml`, `colors.xml`, `themes.xml`, `xml/*` backup rules, fonts, drawables)
+>   - Aset fixture screenshot (`public/assets/...`)
+> - Klaim manifest (bebas izin `INTERNET`/`ACCESS_NETWORK_STATE`, `android:allowBackup="false"`, `ACTION_STOP` ber-prefix `applicationId`) hanya terkonfirmasi tidak langsung lewat `AuditRobolectricRemediationTest.kt`; deklarasi `<queries>` untuk `com.funtomic.matchmasters` belum dapat diverifikasi langsung dari manifest.
+> - **Status perbaikan dari audit sebelumnya** (`public/assets/aistudio/`): sebagian besar temuan lama **sudah diperbaiki** di kode saat ini — antara lain `AutoLoopController` asli (bukan stub), modularisasi `LiveCaptureService`, `MatchDetector` *shape-internal adjacency*, kombo `Crystal` + `Special` di `CascadeSimulator`, *Anti-Gravity Drillin' Down*, logika 2 langkah PvP (`keepsTurnBaseline`), penghapusan *ghost cascade dots*, `markerExcludeRects`, *lifecycle* bitmap ML Kit (`addOnCompleteListener`), `rethrow CancellationException`, `@Volatile` cache `CalibrationStore`, dan R8 pada `release`. Temuan di bawah ini berfokus pada **isu yang masih aktif**.
+
+---
+
+## Ringkasan Temuan
+
+| Kategori | Tinggi | Sedang | Rendah | Total |
+|---|---:|---:|---:|---:|
+| **Stabilitas (S)** | 2 | 3 | 2 | 7 |
+| **Performa & GC (P)** | 2 | 2 | 2 | 6 |
+| **Fungsi & Logika (F)** | 1 | 6 | 3 | 10 |
+| **Tampilan & UI/UX (U)** | 0 | 3 | 3 | 6 |
+| **Total** | **5** | **14** | **10** | **29** |
+
+---
+
+# 1. Audit Performa & Stabilitas
+
+## 1.1 Stabilitas Kritis (Crash / ANR / Race Condition)
+
+### [Tinggi] S-1. Risiko `ForegroundServiceDidNotStartInTimeException` saat start gagal
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureService.kt` (`onStartCommand`)
+- **Masalah:** Saat `!Settings.canDrawOverlays(this)` atau `consent == null`, service langsung memanggil `stopSelfCleanly(...)` **sebelum** memanggil `startForegroundNotification()`. Karena `MainActivity` menjalankannya lewat `ContextCompat.startForegroundService(...)`, Android 8+ dapat mematikan aplikasi dengan `ForegroundServiceDidNotStartInTimeException` jika service berhenti tanpa sempat memanggil `startForeground()`.
+- **Saran:** Panggil `startForegroundNotification()` paling awal di `onStartCommand()` (atau validasi prasyarat sebelum memanggil `startForegroundService` + tetap panggil `startForeground()` singkat sebelum `stopSelfCleanly()` bila jalur gagal tercapai).
+
+### [Tinggi] S-2. Data race pada `OnlineCalibrator` (`MutableMap` tidak thread-safe)
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureOverlayCoordinator.kt` (`applyOverlayCellCorrection`) & `app/src/main/java/com/example/capture/LiveCaptureFrameProcessor.kt` (`processFrame`)
+- **Masalah:** `applyOverlayCellCorrection()` memanggil `onlineCalibrator.learnFromUserCorrection(...)` langsung di **Main thread** (sebelum `scope.launch { runSerialized { ... } }`), sedangkan `processFrame()` membaca `onlineCalibrator.normalPrototypes()` dan `assistPrototypes()` di `Dispatchers.Default`. `normalMap`/`assistMap` di `OnlineCalibrator` adalah `MutableMap` biasa tanpa sinkronisasi, sehingga berisiko `ConcurrentModificationException` atau pembacaan warna korup saat koreksi sel dilakukan.
+- **Saran:** Sinkronkan `OnlineCalibrator` (`@Synchronized` / `synchronized(lock)` atau ganti ke *immutable snapshot swap*), atau pindahkan `learnFromUserCorrection` ke dalam blok `runSerialized { ... }`.
+
+### [Sedang] S-3. Mutasi `screenW` / `screenH` lintas thread tanpa `@Volatile`
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureOverlayCoordinator.kt` (`screenW`, `screenH`) & `app/src/main/java/com/example/capture/LiveCaptureService.kt` (`onCapturedContentResize`, `processFrame`)
+- **Masalah:** `screenW`/`screenH` ditulis dari `CaptureFrameThread` (`onCapturedContentResize`) tanpa `@Volatile`, lalu dibaca dari `Dispatchers.Default` (`processFrame`) dan `Main` (`onDragMoved`, `reportControlWindowBounds`).
+- **Saran:** Jadikan `screenW`, `screenH`, dan `screenDpi` `@Volatile` (atau simpan sebagai satu objek immutable `@Volatile`).
+
+### [Sedang] S-4. Publikasi OCR setelah service berhenti
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureHudCoordinator.kt` (`runHudPass`)
+- **Masalah:** `ocrReader.readHudBundle(...)` bersifat *suspend* (±100–300 ms). Setelah kembali, `LiveCaptureSessionBus.updateState { cur -> ... }` tidak memeriksa `if (!cur.isServiceRunning) return@updateState cur`. Jika pengguna menekan **Stop** tepat saat OCR sedang berjalan, hasil bisa menulis kembali `modeClassification`, `loadoutDetection`, atau `effectiveParams` setelah `markServiceStopped()` membersihkannya.
+- **Saran:** Tambahkan guard `if (!cur.isServiceRunning) return@updateState cur` di dalam lambda `updateState` setelah `readHudBundle`.
+
+### [Sedang] S-5. Sinkronisasi `autoLoop` dapat meleset saat publish ditolak
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureFrameProcessor.kt` (`applyEvaluation`)
+- **Masalah:** `autoLoop.onRecommendationReady(...)` dipanggil **sebelum** `LiveCaptureSessionBus.updateStateIfCurrentCaptureEvaluation(...)`. Jika bus mengembalikan `false` (papan berubah atau service berhenti di tengah evaluasi), `autoLoop` tetap mencatat `shownBoardSignature = boardSignature` dan `state = SHOW_RECOMMENDATION`, sehingga status internal controller menyimpang dari overlay.
+- **Saran:** Commit state `autoLoop` hanya setelah publish ke bus sukses (atau sediakan rollback saat `published == false`).
+
+### [Rendah] S-6. `clearSessionState()` bisa terlewat saat `stopSelfCleanly()`
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureService.kt` (`stopSelfCleanly`)
+- **Masalah:** Jika `applyOverlayCellCorrection` (bukan `analysisJob`) sedang memegang `processorMutex` saat `stopSelfCleanly()` berjalan, `processorMutex.tryLock()` gagal dan `analysisJob?.invokeOnCompletion` juga tidak menjamin mutex sudah dilepas.
+- **Saran:** Bersihkan state secara terkoordinasi setelah lock dilepas (atau pastikan semua state sesi baru selalu direset ulang saat `onCreate`/`onStartCommand`).
+
+### [Rendah] S-7. `store.update` di Main thread & urutan render awal overlay
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureOverlayCoordinator.kt` (`applyOverlayCellCorrection`, `attachOverlays`) & `app/src/main/java/com/example/capture/LiveCaptureService.kt` (`onStartCommand`)
+- **Masalah:**
+  1. `store.update { ... }` men-serialisasi seluruh JSON `CalibrationSnapshot` secara sinkron di Main thread saat koreksi warna beku (walaupun `SharedPreferences.apply()` asinkron).
+  2. `attachOverlays()` memakai `mainHandler.post { ... }`, sementara `startObserversAndLoop()` juga mem-post ke `Dispatchers.Main`; jika emit awal terjadi sebelum `addView` selesai, render pertama dilewatkan sampai emit berikutnya.
+- **Saran:** Pindahkan `store.update` ke `Dispatchers.IO`/`Default` dan panggil `renderUpdate(...)` segera setelah `controlView` berhasil dipasang di `attachOverlays()`.
+
+---
+
+## 1.2 Performa CPU, Baterai, Memori & GC
+
+### [Tinggi] P-1. `OverlayControlView.render()` tanpa *equality guard* & memicu alokasi berulang
+- **Lokasi:** `app/src/main/java/com/example/capture/OverlayControlView.kt` (`render`)
+- **Masalah:** Berbeda dari `OverlayMarkerView.render()` yang memeriksa `!sameVisualState`, `OverlayControlView.render()` **tidak punya guard**. Setiap kali `LiveCaptureSessionBus.state` berubah — termasuk pembaruan `markerExcludeRects` dari `OverlayMarkerView.onDraw()` — `controlView.render()` berjalan penuh:
+  - Memanggil ulang `StrategyProfileResolver.resolve(...)`.
+  - Membuat ulang ±28 `GradientDrawable` (`pillBg(...)`) dan memanggil `Color.parseColor(...)` berulang kali untuk tombol bar, tab, chip rank, perk, mutasi, hot color, dan grid warna beku.
+- **Saran:** Tambahkan guard kesamaan state visual relevan sebelum `render()`, serta *cache* warna `Int` dan mutasi `GradientDrawable` yang sudah ada via `setColor()`/`setStroke()`.
+
+### [Tinggi] P-2. Loop capture tetap bekerja berat pada papan statis
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureFrameProcessor.kt` (`processFrame`)
+- **Masalah:** Pengecekan *early-return* `digest == lastFrameDigest` berada **setelah**:
+  1. `frame.getPixels(pixels, ...)` menyalin ~4,6 MB piksel (`720 × 1600`) setiap 320 ms.
+  2. `AutoBoardCalibrator.calibrate(...)` memindai lattice penuh setiap 950 ms meski `roiTrackingStatus == LOCKED` dan layar diam.
+  3. `hudCoordinator.runHudPass(...)` menjalankan `HudVisualScanner.scan`, `PipReader.readStrip`, dan **OCR ML Kit setiap 1200 ms** meski layar tidak berubah.
+  4. Pada kondisi `DeadBoard` / `InsufficientBoard`, `st.recommendations.isNotEmpty()` bernilai `false` dan `RecommendationEngineV2` **tidak men-cache `DeadBoard`**, sehingga evaluasi penuh diulang setiap 320 ms.
+- **Saran:**
+  - Lakukan hash cepat *pre-pass* (termasuk band HUD) sebelum memanggil `AutoBoardCalibrator`, `HudVisualScanner`, dan OCR pada frame statis (gunakan *heartbeat* 3–5 detik bila statis).
+  - Cache hasil `DeadBoard` berdasarkan `boardSig + physicalModHash`.
+
+### [Sedang] P-3. `SpecialDetector.detect()` memindai seluruh piksel sel (`step = 1`)
+- **Lokasi:** `app/src/main/java/com/example/vision/SpecialDetector.kt` (`detect`)
+- **Masalah:** Setiap kali `digest` berubah, `SpecialDetector` melakukan loop dengan `step = 1` ke seluruh piksel di 49 sel (atau 64–81 sel pada `Super Sized`). Pada ukuran `720×1600` (±95×95 px/sel), ini sekitar **~440 ribu+ iterasi piksel/frame** lengkap dengan perhitungan `dx`, `dy`, `rSq`, dan konversi RGB→HSV — padahal `BoardSampler` memakai `step ≈ 9 px`.
+- **Saran:** Gunakan `step = maxOf(1, minOf(cellW, cellH) / 24)` atau batasi pengecekan ke geometri ring/core/axes yang relevan.
+
+### [Sedang] P-4. Tekanan alokasi GC pada `BoardSampler`, `HsvClassifier`, `HudVisualScanner`, dan `ImageReader`
+- **Lokasi:**
+  - `app/src/main/java/com/example/capture/LiveCaptureService.kt` (`acquireLatestBitmap`): bila `rowPadding != 0` (umum pada buffer GPU ter-align 64/128 px), `Bitmap.createBitmap(paddedBitmap, 0, 0, image.width, h)` mengalokasikan dan mendaur ulang `Bitmap` baru **setiap 320 ms**.
+  - `app/src/main/java/com/example/vision/BoardSampler.kt` & `app/src/main/java/com/example/vision/HsvClassifier.kt`: mengalokasikan `ringPx`, `patchPx`, `filtered`, `vividOnly`, `sortedS`, `sortedV`, `relAngles`, serta `activePalette.map{}.sortedBy{}` per sel.
+  - `app/src/main/java/com/example/vision/HudVisualScanner.kt`: memanggil `HsvClassifier.rgbToHsv()` yang mengalokasikan `HsvColor` baru per piksel sampel.
+- **Saran:** Sediakan 1 `reusableCroppedBitmap` (+ `Canvas` copy) ketika `rowPadding != 0`, gunakan *scratch array* yang dipakai ulang di `BoardSampler`/`HsvClassifier`, dan hitung HSV inline tanpa alokasi `HsvColor` di `HudVisualScanner`.
+
+### [Rendah] P-5. `coil-compose` untuk satu drawable lokal statis & keep ML Kit luas
+- **Lokasi:** `app/build.gradle.kts`, `app/src/main/java/com/example/ui/HomeTabScreen.kt` (`HeroCommandCard`), `app/proguard-rules.pro`
+- **Masalah:**
+  - `coil-compose` dipakai hanya untuk merender satu resource lokal statis (`R.drawable.img_tactical_hud_hero`) di `HeroCommandCard`.
+  - Aturan `-keep class com.google.mlkit.** { *; }` menjaga seluruh kelas ML Kit sehingga membatasi efektivitas shrinking R8. (Build `release` sendiri sudah mengaktifkan `isMinifyEnabled = true` & `isShrinkResources = true`.)
+- **Saran:** Ganti `AsyncImage` statis dengan `Image(painterResource(...))` bila Coil tidak dibutuhkan di tempat lain, dan persempit aturan `-keep` ML Kit setelah uji release.
+
+### [Rendah] P-6. `lastObservedAutoTrack` memicu tulis `SharedPreferences` mubazir di frame 1
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureFrameProcessor.kt` (`lastObservedAutoTrack = true`)
+- **Masalah:** Saat sesi dimulai dengan `autoTrackRoiEnabled = false`, perbandingan `false != true` pada frame pertama langsung memicu `store.update` dengan nilai yang sama.
+- **Saran:** Inisialisasi `lastObservedAutoTrack = snap.autoTrackRoiEnabled` dan `lastObservedManualRoi` di `initFromSnapshot()`.
+
+---
+
+# 2. Audit Fungsi & Tampilan
+
+## 2.1 Bug Fungsional (Logika Engine, Vision, HUD & State)
+
+### [Tinggi] F-1. Pil label Booster Target & badge swap menimpa tengah sel di dalam ROI (kontaminasi `BoardSampler`)
+- **Lokasi:** `app/src/main/java/com/example/capture/OverlayMarkerView.kt` (`drawBoosterTarget`, `onDraw`)
+- **Masalah:** Meskipun bingkai sel primer (`r >= 0.85`) sudah aman dan `markerExcludeRects` sudah mengecualikan pil dari **HUD/OCR**, pil teks di **dalam** area papan **tidak dikecualikan dari `BoardSampler`**:
+  - `CELL_CROSS`: `labelAnchorY = cy - cellH * 0.55f` (menutupi sel di atas pusat silang).
+  - `ROW`: `labelAnchorY = top + cellH * 0.5f` (menutupi sel paling kanan baris).
+  - `COL`: `labelAnchorY = roiT + dp(18f)` (menutupi baris 0 kolom tersebut).
+  - Badge swap (`LAST!`, `Combo`, `2-Ply`, `PvP`): `badgeY = min(ay, by) - baseR * 1.15f` (menutupi sel di atas swap saat bukan baris 0).
+  Karena `MediaProjection` menangkap overlay sendiri, pil tersebut berpotensi menggeser pembacaan HSV sel yang tertutupi dan menurunkan `confidence` atau mengubah warna terbaca.
+- **Saran:** Pindahkan label booster & badge swap ke **luar** batas ROI (mis. gabungkan ke pil tepi atas/bawah ROI), atau lewati/tandai sel yang beririsan dengan `markerExcludeRects` di `BoardSampler`.
+
+### [Sedang] F-2. `computeFrameDigestKey()` melewatkan perubahan skor/timer/charge & sampel grid agak jarang untuk `8×8`/`9×9`
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureFrameProcessor.kt` (`computeFrameDigestKey`)
+- **Masalah:**
+  1. Hash digest belum menyertakan `currentScore`, `opponentScore`, `playerHp`, `opponentHp`, `turnSecondsRemaining`, `oxygenSeconds`, `currentRound`, `totalRounds`, `boosterChargeCurrent`, `boosterChargeTarget`, maupun `boosterActivationsThisTurn`. Saat OCR memperbarui angka-angka tersebut pada papan diam, `digest == lastFrameDigest` menyebabkan *early-return* sehingga skor/timing/risk profile tidak dihitung ulang.
+  2. Sampling 16×22 pada seluruh layar hanya menghasilkan ±10 sampel vertikal pada papan yang tingginya ~44% layar (mis. screenshot `0.494..0.932`), sehingga pada grid `8×8`/`9×9` perubahan lokal 1–2 keping berisiko terlewat.
+- **Saran:** Sertakan field HUD dinamis ke `computeFrameDigestKey` (atau kembalikan flag `hudValuesChanged` dari `runHudPass` untuk mereset digest), dan tingkatkan kepadatan sampling di dalam `activeRoi`.
+
+### [Sedang] F-3. `perkTracker` mudah mengunci status `Terpakai` secara keliru akibat animasi redup
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureHudCoordinator.kt` (`runHudPass`) & `app/src/main/java/com/example/vision/LoadoutDetector.kt` (`PerkStabilityTracker`)
+- **Masalah:** `perkTracker.observe(visualHud)` dipanggil setiap frame (±320 ms), dan men-latch perk sebagai **`Terpakai` permanen** setelah **2 frame beruntun** (~640 ms) ikon tampak redup. Animasi booster, efek kilat, atau pop-up singkat selama ~0,7 detik sudah cukup mematikan saran perk sampai match selesai (kecuali diubah manual di tab Koreksi).
+- **Saran:** Naikkan ambang *latch* `Terpakai` menjadi minimal 4–6 frame konsisten (≥1,5 detik) saat layar tidak gelap dan tidak sedang animasi besar.
+
+### [Sedang] F-4. Deteksi `detectedHotColorHint` rawan *false positive* dan mengacaukan `ModeClassifier`
+- **Lokasi:** `app/src/main/java/com/example/vision/HudVisualScanner.kt` (`detectDominantColorSwatch`) & `app/src/main/java/com/example/vision/ModeClassifier.kt` (`computeHudAffinity`)
+- **Masalah:** `detectDominantColorSwatch()` mengambil warna dominan di strip tengah atas (`x = 0.36..0.64`) dekat tepi atas papan. Banner arena atau UI berwarna solid bisa memicu `detectedHotColorHint != null`, yang langsung memberi bobot `+0.60` ke mode **`Hot Color`** di `ModeClassifier`.
+- **Saran:** Batasi penggunaan `detectedHotColorHint` hanya ketika mode aktif memang `hot_color` (atau syaratkan rasio *swatch* ketat + verifikasi teks banner).
+
+### [Sedang] F-5. Histeresis `BoosterTargetSolver` mencampur label lama dengan alasan/skor baru
+- **Lokasi:** `app/src/main/java/com/example/engine/BoosterTargetSolver.kt` (`solve`)
+- **Masalah:** Saat selisih skor `< 10%` sehingga histeresis menahan target sebelumnya (`targetRow`, `targetCol`, `targetColor`, `targetCells`, `shortLabel`), kode tetap menyalin `detailReason`, `readinessScore`, `isReadyToActivate`, dan `rawScore` dari **`computed`** (target baru). Teks alasan dapat menyebut baris/kolom berbeda dari kotak sorotan overlay, dan `rawScore` ikut merosot perlahan seiring waktu (*baseline drift*).
+- **Saran:** Saat histeresis aktif, pertahankan juga `detailReason` dan `rawScore` dari `hysteresis.previous`.
+
+### [Sedang] F-6. `isBoardVisibleNow` di frame 1 dapat terbaca `true` secara prematur
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureHudCoordinator.kt` (`runHudPass`)
+- **Masalah:** `isBoardVisibleNow = !isLobbyLike && lastUnknownRatio <= MAX_READABLE_UNKNOWN_RATIO` memakai `lastUnknownRatio` dari frame **sebelumnya** (nilai awal `0f`), sehingga frame pertama non-board bisa lolos sebelum `BoardSampler` menghitung rasio sebenarnya.
+- **Saran:** Inisialisasi `lastUnknownRatio = 1f` di `LiveCaptureFrameProcessor` dan reset ke `1f` pada `clearSessionState()` / `resetForResize()`.
+
+### [Sedang] F-7. `keepsTurnBaseline` pada mode PvP berbatas langkah (`Best Turn Wins`)
+- **Lokasi:** `app/src/main/java/com/example/engine/RecommendationEngineV2.kt` (`keepsTurnBaseline`)
+- **Masalah:** `isVerifiedTurnCounter = strategy.hasMoveLimit || ...` menganggap semua mode dengan `hasMoveLimit = true` mempertahankan giliran selama `m >= 2`. Pada format PvP seperti **`Best Turn Wins`**, pemain tidak selalu menyimpan giliran hingga 4+ langkah berturut-turut, sehingga penalti *PvP denial* bisa terlewat terlalu dini.
+- **Saran:** Bedakan aturan *turn-retention* per mode (`movesPerTurn` di `StrategyProfile` atau khusus mode *multi-move round*).
+
+### [Rendah] F-8. Batas jumlah `QuickPreset` tidak konsisten (10 vs 25)
+- **Lokasi:** `app/src/main/java/com/example/ui/SoloAdvisorViewModel.kt` (`saveCurrentAsQuickPreset`) & `app/src/main/java/com/example/model/CalibrationStore.kt` (`decodeQuickPresets`)
+- **Masalah:** `saveCurrentAsQuickPreset()` memotong daftar menjadi `.take(10)`, sementara `CalibrationJsonCodec` mengizinkan impor hingga `25` preset. Mengimpor 20 preset lalu menambah 1 preset baru akan menghilangkan 11 preset lama tanpa peringatan.
+- **Saran:** Samakan batas menjadi `10` (atau `25`) di kedua tempat.
+
+### [Rendah] F-9. `BlockerState.covered` & `counter` belum diimplementasikan di engine
+- **Lokasi:** `app/src/main/java/com/example/model/BoardModels.kt`, `app/src/main/java/com/example/engine/CascadeSimulator.kt`, `app/src/main/java/com/example/engine/MatchDetector.kt`
+- **Masalah:** Model sudah mendeklarasikan `covered` dan `counter`, namun simulasi baru menegakkan `frozen` dan `locked`.
+
+### [Rendah] F-10. Reset `movesRemaining = null` saat overlay berhenti & `moves` di `ManualBoardPanel`
+- **Lokasi:** `app/src/main/java/com/example/ui/SoloAdvisorViewModel.kt` (`justStopped`) & `app/src/main/java/com/example/ui/ManualBoardPanel.kt`
+- **Masalah:** Setelah overlay berhenti, `movesRemaining` menjadi `null` (`ManualBoardPanel` menampilkan `Langkah: —`), dan mengetuk `+` langsung melompat ke `1` (status **`LAST!`**).
+- **Saran:** Mulai stepper dari default wajar (mis. `5` atau `7`) atau beri label jelas bahwa batas langkah sedang nonaktif.
+
+---
+
+## 2.2 Tampilan, UI/UX, Navigasi & Konsistensi
+
+### [Sedang] U-1. Ukuran grid `Super Sized` (`8×8` / `9×9`) tidak ada di Tab Pengaturan
+- **Lokasi:** `app/src/main/java/com/example/ui/SettingsTabScreen.kt` vs `app/src/main/java/com/example/ui/GuideSheet.kt` (baris 183) & `app/src/main/java/com/example/ui/Sheets.kt` (`SettingsSheetContent`)
+- **Masalah:** `GuideSheet.kt` mengarahkan pengguna: *"Super Sized pilih 8×8 atau 9×9 di Pengaturan"*, tetapi **`SettingsTabScreen.kt` tidak menampilkan pemilih `8×8`/`9×9`** tersebut. Kontrol itu hanya ada di `SettingsSheetContent` (yang tidak memiliki tombol pembuka terlihat dari 4 tab utama) dan di `CalibrationSheetContent` (di balik tombol **"Buka ROI/Pip"** di Tab Kalibrasi).
+- **Saran:** Pindahkan pemilih grid `Super Sized` (`8×8`/`9×9`) ke `SettingsTabScreen.kt` dan hapus duplikasi `SettingsSheetContent` (atau sinkronkan keduanya termasuk `testTag`).
+
+### [Sedang] U-2. Tab Kalibrasi selalu menyorot langkah `#1`, tidak sinkron dengan pilihan `#2`/`#3`
+- **Lokasi:** `app/src/main/java/com/example/ui/CalibrateTabScreen.kt` (baris 55)
+- **Masalah:** `val bestMove = (state.previewEvaluation as? EvaluationResult.Recommendations)?.moves?.firstOrNull()` selalu meng-highlight `#1`. Jika pengguna memilih `#2` atau `#3` di Tab Beranda atau di bar overlay, pratinjau papan di Tab Kalibrasi tetap menyorot `#1`.
+- **Saran:** Ambil langkah sesuai `state.selectedRecommendationRank` (selaras dengan `OverlayMarkerView` & `HomeTabScreen`).
+
+### [Sedang] U-3. Tombol `Stop` pada bar overlay bisa tersembunyi tanpa indikator scroll di layar sempit
+- **Lokasi:** `app/src/main/java/com/example/capture/OverlayControlView.kt` (`barButtonsScroll`)
+- **Masalah:** 5 tombol + handle (`minWidth = 48dp` × 6 = `288dp` + padding/margin) melebihi lebar aman `300dp` pada ponsel `320dp` atau saat `overlayBarScale = 1.25f`. `HorizontalScrollView` mencegah *clipping*, tetapi `isHorizontalScrollBarEnabled = false` membuat tombol **Stop** dapat tergeser ke luar layar tanpa petunjuk scroll.
+- **Saran:** Aktifkan *fade edge* (`isHorizontalFadingEdgeEnabled = true`), tampilkan scrollbar tipis, atau letakkan tombol **Stop** di luar `HorizontalScrollView` agar selalu terlihat.
+
+### [Rendah] U-4. Teks `Pilihan Utama:`, pemotongan nama mode, & masa tayang toast di overlay
+- **Lokasi:** `app/src/main/java/com/example/capture/OverlayControlView.kt` (`modeBtn`, `bestSummaryText`) & `LiveCaptureHudCoordinator.kt` (`syncManualTriggers`)
+- **Masalah:**
+  - `modeBtn` memiliki `maxWidth = dp(68)` sehingga nama mode panjang (mis. `"Multiplier Mushrooms"`, `"The Floor Is Lava"`) terpotong keras.
+  - Di tab **Strategi**, `bestSummaryText` tetap menulis `"Pilihan Utama: ..."` meskipun pengguna memilih peringkat `#2` atau `#3` (sedangkan `statusLine` sudah benar menulis `"Pilihan #2 ..."`).
+  - Toast kunci match (`matchLockToastText`) hanya dibersihkan di `syncManualTriggers()` ketika frame baru diproses — bila overlay dijeda atau di luar game, toast akan tetap tampil sampai diketuk.
+
+### [Rendah] U-5. Dimming merata pada `OverlayMarkerView` menurunkan keterbacaan teks
+- **Lokasi:** `app/src/main/java/com/example/capture/OverlayMarkerView.kt` (`render`)
+- **Masalah:** Mengatur `View.alpha = newConfig.overlayMarkerAlpha` (dapat turun hingga `0.30f`) ikut memudarkan latar belakang pil gelap dan teks `L:7 [Titik]` / status booster.
+- **Saran:** Terapkan `overlayMarkerAlpha` hanya ke stroke/bingkai di papan; jaga teks dan latar pil tetap terbaca (mis. alpha minimum `0.80f`).
+
+### [Rendah] U-6. Detail minor UI, metadata & kualitas suite test
+- **`HomeTabScreen.kt` (`TacticalMoveCard`):** jika `pointsEv == 0.0` (mis. `Any Move`), `topScore.coerceAtLeast(1.0)` menyebabkan opsi `#2` yang juga `0.0` tampil sebagai `-1 pt`.
+- **`SetupTabScreen.kt`:** `DropdownMenu` booster menampilkan 40 item daftar datar tanpa pengelompokan tier atau pencarian.
+- **`Sheets.kt` (`PairSheetContent`):** cabang `if (item.isIdealUnowned)` tidak pernah bernilai `true` di `PairRecommender.kt`, dan belum ada toggle kepemilikan per booster (hanya per tier).
+- **`OverlayMarkerView.kt`:** `Color.parseColor("#A78BFA")` masih dipanggil langsung di `drawPerkTargetCells()` tiap `onDraw()`.
+- **`HudVisualScanner.kt`:** helper `blueOrCyanRatioNotExtreme` memiliki nama menyesatkan (isinya hanya `s.goldRatio > s.copperRatio`).
+- **`metadata.json`:** masih mencantumkan `"majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]` padahal aplikasi 100% offline.
+- **Kualitas suite test:** `OfficialCatalogWizardAndStrategyTest.kt` masih memakai ID non-katalog (`"mini_cleaver"`, `"pvp_daily_standard"`) dan belum memiliki `@After` reset untuk singleton `LiveCaptureSessionBus`.
+
+---
+
+# 3. Roadmap Prioritas Perbaikan
+
+| Urutan | Fokus | Temuan Terkait | Dampak Utama |
+|---|---|---|---|
+| **1** | **Cegah crash & race condition** | S-1, S-2, S-3, S-4, S-5 | Hilangkan potensi ANR `ForegroundService`, crash `ConcurrentModificationException`, dan state stale saat berhenti/rotasi |
+| **2** | **Isolasi sampling warna & digest** | F-1, F-2, F-3, F-4, F-5, F-6 | Pembacaan warna papan, latch perk, deteksi mode, dan skor HUD tidak lagi terganggu overlay/frame statis |
+| **3** | **Optimasi CPU/baterai/GC** | P-1, P-2, P-3, P-4 | Pangkas alokasi `Bitmap`/`GradientDrawable`/list per frame, kurangi pemakaian OCR & `AutoBoardCalibrator` saat layar diam |
+| **4** | **Konsistensi UI & kebersihan repo** | U-1 s/d U-6, F-7 s/d F-10, P-5, P-6 | Kontrol `8×8`/`9×9` muncul di Tab Pengaturan, sinkronisasi rank di Kalibrasi, tombol Stop selalu terlihat, `metadata.json` & tes bersih |

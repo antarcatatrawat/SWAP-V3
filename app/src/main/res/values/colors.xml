@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="obsidian_bg">#0E1116</color>
+    <color name="surface_base">#171C24</color>
+    <color name="surface_elevated">#212834</color>
+    <color name="accent_cyan">#38BDF8</color>
+    <color name="accent_amber">#FBBF24</color>
+    <color name="accent_orange">#FB923C</color>
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_muted">#94A3B8</color>
+</resources>

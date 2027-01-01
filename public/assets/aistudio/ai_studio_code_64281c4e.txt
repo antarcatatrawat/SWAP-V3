@@ -1,0 +1,234 @@
+# Audit Statis Lengkap — Match Masters Advisor
+
+- **Tanggal Audit:** 1 Januari 2027
+- **Target:** `com.aistudio.soloadvisor.kqvxmt` (`namespace = "com.example"`)
+- **Repositori Referensi:** `antarcatatrawat/Swap-advice` (berdasarkan potongan kode yang dikirimkan)
+- **Metode:** Audit statis menyeluruh (Gradle/build & unit test tidak dieksekusi di lingkungan audit)
+
+> **Catatan Cakupan & Batasan**
+> File yang **tidak termasuk** dalam snapshot kode yang diaudit:
+> - `app/src/main/AndroidManifest.xml`
+> - Seluruh `app/src/main/res/**` (`strings.xml`, `xml/*` backup rules, fonts, drawables)
+> - Aset fixture screenshot (`public/assets/...`)
+>
+> Karena itu, klaim bebas izin `INTERNET`/`ACCESS_NETWORK_STATE`, `android:allowBackup="false"`, `android:exported`, `foregroundServiceType`, serta `<queries>` **belum dapat diverifikasi langsung dari manifest**.
+
+---
+
+## 1. Ringkasan Eksekutif
+
+Secara keseluruhan, proyek ini memiliki **arsitektur yang matang, rapi, dan terstruktur dengan baik** untuk ukuran aplikasi Android *overlay* baca-saja:
+
+- **Pemisahan layer yang kuat:** `model` dan `engine` murni JVM (tanpa dependency Android), `vision` terisolasi untuk pemrosesan piksel/OCR, `capture` dipecah rapi menjadi `Service` + koordinator (`Overlay`, `Hud`, `FrameProcessor`, `AutoLoop`, `MatchContextLock`).
+- **Pengamanan dasar yang baik:** token izin `MediaProjection` sekali pakai (`AtomicReference`), `registerCallback` sebelum `createVirtualDisplay`, *hard-gate* giliran lawan (`isHardBlockedForEvaluation`), *hysteresis* anti-flicker di hampir semua tracker, serta JSON parser mandiri dengan batas ukuran (`512 KB`), kedalaman (`16`), dan sanitasi *escape*.
+- **UI/Aksesibilitas solid:** palet ramah buta warna, target sentuh minimal `48dp` pada bar overlay, dan dukungan adaptif `NavigationBar` / `NavigationRail`.
+
+Namun, ditemukan beberapa bug nyata pada *concurrency*, manajemen memori *native* ML Kit, fisika simulasi, sinkronisasi state overlay, serta kualitas suite pengujian.
+
+| Tingkat Keparahan | Jumlah Temuan |
+|---|---|
+| **High (Tinggi)** | 5 |
+| **Medium (Sedang)** | 10 |
+| **Low / Test & Maintenance** | 10 |
+
+---
+
+## 2. Temuan Prioritas Tinggi (High)
+
+### H-1. Potensi *Native Crash* / *Use-After-Recycle* Saat OCR Dibatalkan
+- **Lokasi:** `app/src/main/java/com/example/vision/HudOcrReader.kt` (`readHudBundle()`, `recognizeTopBlocks()`, `recognizeBottomBitmap()`)
+- **Masalah:** Kedua fungsi `recognize*` membungkus `recognizer.process(inputImage)` dalam `suspendCancellableCoroutine`, tetapi **tidak mendaftarkan `cont.invokeOnCancellation`** dan tidak menunggu *Task* ML Kit selesai. Ketika `analysisJob` dibatalkan (user menekan **Stop**, layar mati, atau `onDestroy()`), blok `finally` di `readHudBundle()` langsung memanggil `rawTopCrop.recycle()` dan `maskedTopCrop.recycle()` sementara *thread* internal ML Kit masih bisa membaca piksel `InputImage.fromBitmap(bitmap, 0)`. Selain itu, `LiveCaptureService.onDestroy()` memanggil `hudCoordinator.close()` (`recognizer.close()`) segera setelah `stopSelfCleanly()`.
+- **Dampak:** Potensi crash native (`SIGSEGV`), `IllegalStateException`, atau pembacaan memori korup saat overlay dihentikan di tengah proses OCR.
+- **Perbaikan:** Jangan `recycle()` bitmap crop di `finally` pemanggil sebelum listener `addOnCompleteListener` ML Kit terpanggil (serahkan pembersihan ke `addOnCompleteListener` dengan flag atomik/kepemilikan bitmap), serta tunda `recognizer.close()` hingga task aktif selesai.
+
+### H-2. *Data Race* Antar-Thread pada *Resize/Rotation* dan Koreksi Sel Overlay
+- **Lokasi:**
+  - `app/src/main/java/com/example/capture/LiveCaptureService.kt` (`projectionCallback.onCapturedContentResize()`)
+  - `app/src/main/java/com/example/capture/LiveCaptureOverlayCoordinator.kt` (`applyOverlayCellCorrection()`)
+- **Masalah:**
+  1. `onCapturedContentResize()` berjalan di `CaptureFrameThread`, lalu langsung memanggil `frameProcessor.resetForResize(resRoi)` dan `hudCoordinator.resetForResize()` **tanpa sinkronisasi**, bersamaan dengan `analysisJob` yang membaca/menulis field *non-thread-safe* (`reusablePixels`, `lastFrameDigest`, `stabilityTracker`, `recStabilizer`, `roiTracker`, `activeStrip`, `pipTracker`, `lastVisualHud`, `visualOppTurnStreak`) di `Dispatchers.Default`.
+  2. `applyOverlayCellCorrection()` menjalankan `scope.launch(Dispatchers.Default)` dan memanggil `frameProcessor.applyEvaluation(...)` secara paralel dengan `analysisJob`, ikut memutasi `recStabilizer` dan `autoLoop` tanpa *lock* atau *single-thread dispatcher*.
+- **Dampak:** *State corruption*, `ArrayIndexOutOfBoundsException` pada `reusablePixels`, atau rekomendasi tidak konsisten saat orientasi berubah / saat pengguna mengetuk koreksi warna di mode beku.
+- **Perbaikan:** Lindungi seluruh pemrosesan/reset frame dengan `Mutex` atau arahkan akses `frameProcessor`, `hudCoordinator`, dan `autoLoop` ke satu *single-thread dispatcher* (`Dispatchers.Default.limitedParallelism(1)`).
+
+### H-3. `catch (e: Exception)` Menelan `CancellationException`
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureService.kt` (`startObserversAndLoop()`, loop `analysisJob`)
+- **Masalah:** `CancellationException` merupakan turunan `Exception` di Kotlin Coroutines. Menangkapnya melanggar *structured concurrency*, menghasilkan log error palsu (`"Kesalahan saat memproses frame"`), dan sempat menimpa `lastErrorReason` dengan `"Job was cancelled"`.
+- **Perbaikan:** Tambahkan `if (e is CancellationException) throw e` atau blok `catch (e: CancellationException) { throw e }` sebelum `catch (e: Exception)`.
+
+### H-4. Bug Kombo `Crystal` & *Double-Trigger* `Lightning` di `CascadeSimulator`
+- **Lokasi:** `app/src/main/java/com/example/engine/CascadeSimulator.kt` (`expandComboEffects()`)
+- **Masalah:**
+  1. Saat `hasCrystal && colorCrystalsActive`, kode mengambil warna kristal melalui `val baseColor = board.colorOf(center)` di mana `center = pair.b` pada `swappedBoard`. Karena `pair.a` dan `pair.b` sudah ditukar, jika `spA != CRYSTAL` dan `spB == CRYSTAL`, maka `pair.b` justru berisi **`spA`** (bukan `CRYSTAL`), sehingga warna yang diledakkan adalah warna special pasangannya (atau `null` sehingga tidak meledak).
+  2. Blok `if (hasCrystal && colorCrystalsActive)` **tidak memiliki `return`**, sehingga eksekusi jatuh (*fall-through*) ke bawah dan memanggil `expandSingleSpecial(center, spA)` + `expandSingleSpecial(center, spB)` lagi. Jika pasangannya `LIGHTNING` dalam mode Monte Carlo, efek acak `LIGHTNING` terpanggil dua kali.
+- **Dampak:** Estimasi skor dan perilaku kombo `Crystal + Special` di mode `Color Crystals` menjadi salah.
+- **Perbaikan:** Ambil warna kristal dari posisi *post-swap* yang tepat (`if (spB == SpecialType.CRYSTAL) board.colorOf(pair.a) else board.colorOf(pair.b)`) atau teruskan dari `originalA`/`originalB`, lalu akhiri blok dengan `return`.
+
+### H-5. Kontaminasi *Sampling* Warna dari `boosterBandPaint` di `OverlayMarkerView`
+- **Lokasi:** `app/src/main/java/com/example/capture/OverlayMarkerView.kt` (`drawBoosterTarget()`)
+- **Masalah:** Meskipun bingkai tepi swap primer (`r >= 0.85`) dan pil teks (`markerExcludeRects`) sudah diisolasi dari *sampling*, fungsi `drawBoosterTarget()` masih menggambar **fill blok penuh baris dan kolom** (`boosterBandPaint`, warna `#34D399` dengan alpha `46/255` ≈ 18% atau hingga `70`) menutupi tengah sel papan, dan area tersebut tidak dikecualikan dari `BoardSampler`.
+- **Dampak:** Saat booster siap dan sorotan `CELL_CROSS`/`ROW`/`COL` aktif, `MediaProjection` ikut merekam tint emerald tersebut sehingga berpotensi menggeser nilai HSV sel Kuning/Biru/Hijau dan memicu salah baca warna atau turunnya `confidence`.
+- **Perbaikan:** Ganti `drawRect(..., boosterBandPaint)` penuh dengan bingkai luar sel (*perimeter-only*) atau garis batas tipis di tepi luar baris/kolom sehingga bagian dalam sel (`r < 0.85`) tetap bersih.
+
+---
+
+## 3. Temuan Prioritas Sedang (Medium)
+
+### M-1. Desinkronisasi `selectedRecommendationRank` vs `primaryRecommendation`
+- **Lokasi:** `LiveCaptureFrameProcessor.kt` (`applyEvaluation()`) & `LiveCaptureSessionBus.kt` (`selectRecommendationRank()`)
+- **Masalah:** Saat pengguna memilih peringkat `#2` atau `#3`, `applyEvaluation()` tetap menimpa `primaryRecommendation = best` (selalu `#1`) tanpa mereset atau mempertahankan `selectedRecommendationRank`. Akibatnya pil mini-kapsul/chip UI tetap menampilkan `#2` sementara panah di papan lompat kembali ke `#1`.
+- **Perbaikan:** Pertahankan pilihan peringkat pengguna saat papan tidak berubah secara struktural, atau reset `selectedRecommendationRank = 1` secara eksplisit saat papan baru masuk.
+
+### M-2. `getLaunchIntentForPackage("com.funtomic.matchmasters")` Memerlukan `<queries>`
+- **Lokasi:** `app/src/main/java/com/example/MainActivity.kt` (`moveTaskToGameOrBackground()`)
+- **Masalah:** Dengan `targetSdk = 37`, Android 11+ (API 30+) menyembunyikan paket aplikasi lain secara default. Tanpa `<queries>` di `AndroidManifest.xml`, tombol **Ke Game** akan mengembalikan `null` dan diam-diam jatuh ke `moveTaskToBack(true)`.
+- **Perbaikan:** Pastikan `<queries><package android:name="com.funtomic.matchmasters" /></queries>` ada di `AndroidManifest.xml`.
+
+### M-3. `isMinifyEnabled = false` pada *Build Type* `release`
+- **Lokasi:** `app/build.gradle.kts` & `app/proguard-rules.pro`
+- **Masalah:** Shrinking dan obfuscation R8 dimatikan di `release`; `proguard-rules.pro` juga masih berisi template komentar saja.
+- **Perbaikan:** Aktifkan `isMinifyEnabled = true` dan `isShrinkResources = true` untuk `release`, lalu verifikasi aturan `-keep` yang diperlukan (ML Kit/Compose).
+
+### M-4. Kontradiksi `metadata.json` & Dependensi Katalog Tak Terpakai
+- **Lokasi:** `metadata.json`, `gradle/libs.versions.toml`, `gradle.properties`
+- **Masalah:** `metadata.json` mencantumkan `"majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]` padahal aplikasi diklaim 100% offline. Di `libs.versions.toml` masih terdapat entri Firebase, Retrofit, OkHttp, Moshi, CameraX, Room, DataStore, serta `googleServices.missing.passthrough=true` di `gradle.properties` (meski tidak dipakai di `app/build.gradle.kts`).
+- **Perbaikan:** Hapus capability Gemini di `metadata.json` dan bersihkan library katalog yang tidak terpakai agar konsisten untuk audit kepatuhan/supply-chain.
+
+### M-5. `guardSuspiciousZeroMoves` Dapat Menahan Status `0 langkah` Secara Permanen
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureHudCoordinator.kt`
+- **Masalah:** Jika OCR/Pip melewati angka `1` (melompat dari `2` langsung ke `0`), selama `unknownRatio <= 0.42f` dan tidak dikunci manual, fungsi ini terus mengembalikan `lastKnownValid = 2`.
+- **Dampak:** Pada kondisi Game Over yang sesungguhnya, overlay tidak otomatis masuk `OutOfMoves` / sembunyi sampai lobi muncul.
+- **Perbaikan:** Gunakan *streak counter* (mis. terima `0` setelah 3–4 pembacaan konsekutif atau saat papan/skor tidak berubah).
+
+### M-6. Batas Waktu 18 Detik `visualOppConfirmed`
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureHudCoordinator.kt`
+- **Masalah:** `visualOppTurnStartedMs` menghentikan deteksi visual giliran lawan secara otomatis setelah `18_000L` ms. Pada giliran lawan yang panjang (>18 detik), *hard-gate* giliran lawan bisa terbuka terlalu cepat.
+- **Perbaikan:** Perpanjang timeout (mis. 35–45 detik) atau hanya izinkan fallback timeout ketika papan sudah tenang dan indikator visual benar-benar meredup.
+
+### M-7. Pembacaan Skor PvP Kiri/Kanan Mengabaikan Skor `0–9`
+- **Lokasi:** `app/src/main/java/com/example/vision/HudOcrReader.kt` (`readHudBundle()`)
+- **Masalah:** Pemisahan skor kiri/kanan memanggil `HudOcrParser.parse(leftHudText, isPvP = false, isHpMode = false)`. Cabang `isPvP = false` memfilter angka `it in 10..2_000_000`, sehingga skor `0`–`9` di awal pertandingan diabaikan (`null`) dan berisiko jatuh ke `snapshot.currentScore` (berpotensi tertukar dengan skor lawan).
+- **Perbaikan:** Izinkan angka `0` (serta `1..9` khusus di zona kartu skor yang bukan timer/ronde) pada parsing zona skor kiri/kanan PvP.
+
+### M-8. `isNewMatchTransition` Rentan Terhadap Glitch OCR
+- **Lokasi:** `app/src/main/java/com/example/capture/AutoLoopController.kt`
+- **Masalah:** `scoreReset = lastObservedScore >= 100 && currentScore < lastObservedScore / 3` langsung memicu `isNewMatchDetected = true` dalam satu kali pembaruan HUD. Satu kali salah baca skor akibat animasi/pop-up dapat membuka kunci `MatchContextLockController`, mereset `ModeStabilityTracker`, dan menghapus *latch* perk `Terpakai`.
+- **Perbaikan:** Wajibkan konfirmasi 2 siklus HUD berturut-turut untuk `scoreReset` atau gabungkan dengan indikasi transisi lobi/papan baru.
+
+### M-9. `LiveCaptureService.onCreate()` Mereset `rows/cols` ke `7×7` & Urutan Swap `VirtualDisplay`
+- **Lokasi:** `app/src/main/java/com/example/capture/LiveCaptureService.kt`
+- **Masalah:**
+  1. `onCreate()` selalu menulis `rows = 7, cols = 7` meskipun mode aktif adalah `super_sized` (8×8/9×9).
+  2. Pada `createOrUpdateVirtualDisplay()`, ketika `vd != null`, `imageReader?.close()` dipanggil **sebelum** `vd.surface = reader.surface` (berbeda dari `recreateSurfaceForResize()` yang sudah benar menukar surface lebih dulu).
+- **Perbaikan:** Hitung dimensi awal menggunakan helper `expectedGridDim` di `onCreate()` dan samakan urutan *swap surface → close old reader* pada `createOrUpdateVirtualDisplay()`.
+
+### M-10. `computeFrameDigestKey` Melewatkan Perubahan Konteks & `ACTION_STOP` Generik
+- **Lokasi:** `LiveCaptureFrameProcessor.kt` & `LiveCaptureService.kt`
+- **Masalah:**
+  1. `computeFrameDigestKey()` tidak menyertakan `cfg.killSwitch`, `cfg.showBoosterTargetOverlay`, maupun parameter loadout/booster; pada papan statis yang belum menaikkan `forceRecalcTrigger`, perubahan konfigurasi bisa terlewat oleh *early-return* `digest == lastFrameDigest`.
+  2. `ACTION_STOP = "com.example.action.STOP_CAPTURE"` dan `namespace = "com.example"` masih memakai nama template generik.
+- **Perbaikan:** Sertakan hash ringan konteks relevan ke digest, dan gunakan prefix `applicationId` untuk action intent.
+
+---
+
+## 4. Temuan Rendah (Low / Informational) & Kualitas Test
+
+1. **Inkonsistensi bobot penalti PvP Denial (`RecommendationEngineV2.kt` vs `MonteCarloRefill.kt`):**
+   Finalis MC Round 2 memakai `0.35×` (`triggeredSpecials * 10`, `oppRedGain * 4`), sedangkan jalur deterministik Stage 4 memakai `0.30×` (`triggeredSpecials * 12`, `oppRedGain * 5`). Samakan konstanta/rumus agar perbandingan ranking konsisten.
+2. **Hard-lock menaikkan `confidencePercent` buatan (`MatchContextLock.kt`):**
+   `confidencePercent = if (isFrozen) max(raw.confidencePercent, 88) else raw.confidencePercent` dapat menyamarkan keyakinan awal yang sebenarnya ~68%. Simpan skor asli dan tampilkan status `"Terkunci"` terpisah.
+3. **`decodeQuickPresets` tanpa batas jumlah (`CalibrationStore.kt`):**
+   `saveCurrentAsQuickPreset()` membatasi `.take(10)`, namun `CalibrationJsonCodec.decodeQuickPresets()` menerima jumlah preset tak terbatas dari file JSON impor (hingga 512 KB). Tambahkan batas jumlah (mis. `.take(10)` atau `.take(25)`).
+4. **`LEGACY_MODE_MAP` memetakan `"pvp_daily"` ke `"five_colors"` (`CalibrationStore.kt`):**
+   Migrasi ini diam-diam mengubah preset lama Daily PvP umum menjadi mode **5 Colors** (5 warna). Memetakannya ke `"pvp_standard"` lebih aman.
+5. **`MiniJsonParser` & `decodeRoiProfiles` (`CalibrationStore.kt`):**
+   `parseValue()` belum memeriksa EOF/*trailing garbage* setelah nilai root JSON. Selain itu `NormalizedRoi(...).clamped()` dipanggil sebelum `.isValid()`, sehingga nilai `NaN`/`Infinity` diam-diam menjadi `DEFAULT_PORTRAIT` alih-alih ditolak.
+6. **Lebar bar kontrol overlay pada layar sempit (`OverlayControlView.kt`):**
+   5 tombol + handle (`minWidth = 48dp` × 6 = `288dp` + padding/margin ≈ `310–320dp`) berpotensi terpotong di tepi layar ponsel 320dp–360dp, terutama pada `overlayBarScale = 1.25f`.
+7. **Inkonsistensi `movesRemaining = null` di UI Manual (`SoloAdvisorViewModel.kt`, `ManualBoardPanel.kt`):**
+   Saat layanan berhenti (`justStopped`), `movesRemaining` di-set `null`. `MoveZone` menganggap `null` sebagai `NORMAL`, sementara `ManualBoardPanel` menampilkan `Langkah: 0`.
+8. **`BlockerState.covered` & `counter` belum diimplementasikan (`CascadeSimulator.kt`, `MatchDetector.kt`):**
+   Properti sudah ada di model, tetapi fisika baru menegakkan `frozen` dan `locked`.
+9. **Kualitas suite unit test:**
+   - `AutoBoardTrackingTest.realMatchMastersScreenshotDetectsExactLatticePipsAndColors()` diam-diam `return` (*false green*) jika file gambar fixture tidak ada; ganti dengan `Assume.assumeTrue(...)`.
+   - `AuditUiLogicRegressionTest.calibrationJsonCodec_normalizesLegacy8x7To7x7AndClampsSuperSized()` memakai key `"boardRows"`/`"boardCols"`, sedangkan `CalibrationJsonCodec` membaca `"rows"`/`"cols"`.
+   - `EngineAuditFixesTest` menggunakan ID fiktif (`"classic"`, `"mini_boom"`, `"mini_cleaver"`) yang tidak ada di katalog resmi.
+   - `AuditImprovementsVerificationTest` memutasi singleton `LiveCaptureSessionBus` tanpa `@After` reset, berisiko memengaruhi urutan tes.
+   - `testScreenshotBitmap` pada `SoloAdvisorViewModel` tidak memiliki penanganan eksplisit saat bitmap lama diganti (tekanan heap pada uji foto resolusi besar berulang kali).
+10. **Catatan minor `OverlayMarkerView.kt`:**
+    `pillBgPaint.alpha` dimulai dari `0xEC` (236) tetapi di-hardcode kembali ke `221` di akhir `drawBoosterTarget()`. `Color.parseColor(...)` juga dipanggil berulang di dalam `onDraw()` — sebaiknya di-cache sebagai konstanta `Int`.
+
+---
+
+## 5. Contoh Perbaikan Kritis
+
+### A. Perbaikan `CancellationException` (`LiveCaptureService.kt`)
+```kotlin
+} catch (e: kotlinx.coroutines.CancellationException) {
+    throw e
+} catch (e: Exception) {
+    Log.e(TAG, "Kesalahan saat memproses frame", e)
+    frameProcessor.invalidateDigest()
+    LiveCaptureSessionBus.updateState {
+        it.copy(lastErrorReason = "Kesalahan frame: ${e.message}")
+    }
+}
+```
+
+### B. Perbaikan Lifecycle Bitmap ML Kit (`HudOcrReader.kt`)
+```kotlin
+// Jangan recycle() di blok finally pemanggil bila task ML Kit masih berjalan.
+val task = recognizer.process(InputImage.fromBitmap(bitmap, 0))
+task.addOnCompleteListener {
+    if (ownsBitmap && !bitmap.isRecycled) bitmap.recycle()
+}
+cont.invokeOnCancellation {
+    // Biarkan addOnCompleteListener yang membersihkan bitmap setelah ML Kit selesai
+}
+```
+
+### C. Perbaikan Kombo `Crystal` (`CascadeSimulator.kt`)
+```kotlin
+val hasCrystal = spA == SpecialType.CRYSTAL || spB == SpecialType.CRYSTAL
+if (hasCrystal && colorCrystalsActive) {
+    // Pada swappedBoard, posisi asal spA berada di pair.b dan spB di pair.a
+    val crystalColor = if (spB == SpecialType.CRYSTAL) {
+        board.colorOf(pair.a)
+    } else {
+        board.colorOf(pair.b)
+    }
+    val other = if (spA == SpecialType.CRYSTAL) spB else spA
+    if (crystalColor != null) {
+        for (r in 0 until board.rows) {
+            for (c in 0 until board.cols) {
+                val tc = CellCoord(r, c)
+                if (board.colorOf(tc) == crystalColor) {
+                    outToClear += tc
+                    if (other != SpecialType.CRYSTAL) {
+                        outToClear.addAll(
+                            expandSingleSpecial(board, tc, other, bombRadius, rng, colorCrystalsActive)
+                        )
+                    }
+                }
+            }
+        }
+    }
+    return
+}
+```
+
+### D. Deklarasi `<queries>` (`AndroidManifest.xml`)
+```xml
+<queries>
+    <package android:name="com.funtomic.matchmasters" />
+</queries>
+```
+
+---
+
+## 6. Roadmap Perbaikan (Urutan Prioritas)
+
+1. **Verifikasi Manifest:** Audit `app/src/main/AndroidManifest.xml`, `res/values/strings.xml`, dan aturan backup (`res/xml/*`) untuk memastikan bebas izin jaringan, `allowBackup="false"`, `exported="false"`, `foregroundServiceType="mediaProjection"`, dan `<queries>`.
+2. **Sprint 1 — Stabilitas & Akurasi Inti:** Selesaikan **H-1**, **H-2**, **H-3**, **H-4**, dan **H-5**.
+3. **Sprint 2 — Konsistensi UX & State:** Selesaikan **M-1**, **M-5**, **M-6**, **M-7**, **M-8**, dan **M-9**.
+4. **Sprint 3 — Hardening & Kebersihan Repo:** Aktifkan R8 untuk `release` (**M-3**), bersihkan `metadata.json` & katalog dependensi (**M-4**), perbarui `ACTION_STOP` (**M-10**), dan rapikan temuan kualitas suite unit test.
